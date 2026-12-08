@@ -1,5 +1,6 @@
 pub mod fetch_pull;
 pub mod gdoc;
+pub mod lifecycle;
 pub mod lock;
 pub mod push;
 pub mod remote;
