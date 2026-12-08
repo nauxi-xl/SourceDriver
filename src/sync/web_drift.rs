@@ -161,6 +161,33 @@ pub async fn scan_live_tree(
     })
 }
 
+pub fn tree_map(tree: Option<&Tree>) -> BTreeMap<&str, &TreeEntry> {
+    tree.map(|t| t.entries.iter().map(|e| (e.path.as_str(), e)).collect())
+        .unwrap_or_default()
+}
+
+/// Compares scanned Drive entries with a base tree by md5: returns `(added, modified, deleted)` paths.
+pub fn classify_changes(
+    entries: &BTreeMap<String, ScannedEntry>,
+    base: &BTreeMap<&str, &TreeEntry>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut added = Vec::new();
+    let mut modified = Vec::new();
+    for (path, e) in entries {
+        match base.get(path.as_str()) {
+            None => added.push(path.clone()),
+            Some(b) if Some(&b.md5) != e.expected_md5.as_ref() => modified.push(path.clone()),
+            Some(_) => {}
+        }
+    }
+    let deleted = base
+        .keys()
+        .filter(|p| !entries.contains_key(**p))
+        .map(|p| p.to_string())
+        .collect();
+    (added, modified, deleted)
+}
+
 fn normalize_ts(s: &str) -> String {
     DateTime::parse_from_rfc3339(s)
         .map(|t| t.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::Secs, true))
@@ -179,24 +206,8 @@ pub async fn detect_and_build_web_commit(
     gdoc_mode: GdocMode,
 ) -> SdResult<Option<WebDriftReport>> {
     let scan = scan_live_tree(client, repo_folder_id, ignore, gdoc_mode).await?;
-    let base: BTreeMap<&str, &TreeEntry> = base_tree
-        .map(|t| t.entries.iter().map(|e| (e.path.as_str(), e)).collect())
-        .unwrap_or_default();
-
-    let mut added = Vec::new();
-    let mut modified = Vec::new();
-    for (path, e) in &scan.entries {
-        match base.get(path.as_str()) {
-            None => added.push(path.clone()),
-            Some(b) if Some(&b.md5) != e.expected_md5.as_ref() => modified.push(path.clone()),
-            Some(_) => {}
-        }
-    }
-    let deleted: Vec<String> = base
-        .keys()
-        .filter(|p| !scan.entries.contains_key(**p))
-        .map(|p| p.to_string())
-        .collect();
+    let base = tree_map(base_tree);
+    let (added, modified, deleted) = classify_changes(&scan.entries, &base);
     if added.is_empty() && modified.is_empty() && deleted.is_empty() {
         return Ok(None);
     }
