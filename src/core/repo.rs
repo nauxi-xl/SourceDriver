@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -356,49 +356,32 @@ impl LocalRepo {
             match self.resolve_input_path(path)? {
                 None => {
                     let disk_files = self.scan_worktree_files(&ignore)?;
-                    for rel in &disk_files {
-                        self.stage_single_file(rel, &mut index)?;
-                        resolved_paths.insert(rel.clone());
-                    }
-                    let missing: Vec<String> = index
-                        .entries
-                        .keys()
-                        .filter(|k| !disk_files.contains(*k))
-                        .cloned()
-                        .collect();
-                    for rel in missing {
-                        index.entries.remove(&rel);
-                        resolved_paths.insert(rel);
-                    }
+                    self.sync_scanned_entries(&disk_files, None, &mut index, &mut resolved_paths)?;
                 }
                 Some(rel) => {
                     let abs = rel_to_os_path(&self.root, &rel);
-                    let is_dir_hint = abs.is_dir();
-                    if ignore.is_ignored(&rel, is_dir_hint) {
+                    if is_implicit_sd_or_git(&rel) {
                         continue;
                     }
 
                     if abs.is_dir() {
-                        let mut disk_files = BTreeMap::new();
-                        scan_dir_files(&abs, &rel, &ignore, &mut disk_files)?;
-                        for file_rel in disk_files.keys() {
-                            self.stage_single_file(file_rel, &mut index)?;
-                            resolved_paths.insert(file_rel.clone());
-                        }
                         let prefix = format!("{rel}/");
-                        let missing: Vec<String> = index
-                            .entries
-                            .keys()
-                            .filter(|k| k.starts_with(&prefix) && !disk_files.contains_key(*k))
-                            .cloned()
-                            .collect();
-                        for file_rel in missing {
-                            index.entries.remove(&file_rel);
-                            resolved_paths.insert(file_rel);
+                        let mut disk_files = BTreeMap::new();
+                        if !ignore.is_ignored(&rel, true) {
+                            scan_dir_files(&abs, &rel, &ignore, &mut disk_files)?;
                         }
+                        let scanned: BTreeSet<String> = disk_files.into_keys().collect();
+                        self.sync_scanned_entries(
+                            &scanned,
+                            Some(&prefix),
+                            &mut index,
+                            &mut resolved_paths,
+                        )?;
                     } else if abs.is_file() {
-                        self.stage_single_file(&rel, &mut index)?;
-                        resolved_paths.insert(rel);
+                        if !ignore.is_ignored(&rel, false) || index.entries.contains_key(&rel) {
+                            self.stage_single_file(&rel, &mut index)?;
+                            resolved_paths.insert(rel);
+                        }
                     } else {
                         let prefix = format!("{rel}/");
                         let mut matched_deleted = false;
@@ -951,6 +934,40 @@ impl LocalRepo {
         Ok(())
     }
 
+    fn sync_scanned_entries(
+        &self,
+        scanned: &BTreeSet<String>,
+        dir_prefix: Option<&str>,
+        index: &mut Index,
+        resolved_paths: &mut HashSet<String>,
+    ) -> SdResult<()> {
+        for rel in scanned {
+            self.stage_single_file(rel, index)?;
+            resolved_paths.insert(rel.clone());
+        }
+
+        let tracked_not_scanned: Vec<String> = index
+            .entries
+            .keys()
+            .filter(|k| {
+                let in_scope = dir_prefix.is_none_or(|p| k.starts_with(p));
+                in_scope && !scanned.contains(*k)
+            })
+            .cloned()
+            .collect();
+
+        for rel in tracked_not_scanned {
+            if !is_implicit_sd_or_git(&rel) && rel_to_os_path(&self.root, &rel).is_file() {
+                self.stage_single_file(&rel, index)?;
+            } else {
+                index.entries.remove(&rel);
+            }
+            resolved_paths.insert(rel);
+        }
+
+        Ok(())
+    }
+
     fn stage_single_file(&self, rel: &str, index: &mut Index) -> SdResult<()> {
         validate_platform_path(rel)?;
         let disk_path = rel_to_os_path(&self.root, rel);
@@ -1009,7 +1026,7 @@ impl LocalRepo {
         Ok(Some(normalize_rel_path(path)?))
     }
 
-    fn scan_worktree_files(&self, ignore: &IgnoreMatcher) -> SdResult<HashSet<String>> {
+    fn scan_worktree_files(&self, ignore: &IgnoreMatcher) -> SdResult<BTreeSet<String>> {
         let mut out = BTreeMap::new();
         scan_dir_files(&self.root, "", ignore, &mut out)?;
         Ok(out.into_keys().collect())
@@ -1203,6 +1220,13 @@ fn validate_branch_name(name: &str) -> SdResult<()> {
         }
     }
     Ok(())
+}
+
+fn is_implicit_sd_or_git(rel_posix: &str) -> bool {
+    rel_posix == ".sd"
+        || rel_posix.starts_with(".sd/")
+        || rel_posix == ".git"
+        || rel_posix.starts_with(".git/")
 }
 
 fn has_blocking_file_ancestor(root: &Path, rel_posix: &str) -> bool {
@@ -1624,5 +1648,68 @@ mod tests {
             "hello nested"
         );
         assert!(repo.load_index().unwrap().entries.contains_key("dir/sub.txt"));
+    }
+
+    #[test]
+    fn stage_paths_keeps_already_tracked_files_even_when_newly_ignored() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = LocalRepo::init(root, "main").unwrap();
+
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("keep.log"), "v1\n").unwrap();
+        fs::write(root.join("sub").join("nested.log"), "nested-v1\n").unwrap();
+        fs::write(root.join("gone.txt"), "will-delete\n").unwrap();
+        repo.stage_paths(&[Path::new(".")]).unwrap();
+        repo.commit("initial", None).unwrap();
+
+        // Now ignore *.log, modify tracked .log files, add an untracked .log, and delete gone.txt
+        fs::write(root.join(".sdignore"), "*.log\n").unwrap();
+        fs::write(root.join("keep.log"), "v2\n").unwrap();
+        fs::write(root.join("sub").join("nested.log"), "nested-v2\n").unwrap();
+        fs::write(root.join("untracked.log"), "should-ignore\n").unwrap();
+        fs::remove_file(root.join("gone.txt")).unwrap();
+
+        // Staging "." must preserve/update already-tracked .log files, ignore untracked.log, and drop deleted gone.txt
+        repo.stage_paths(&[Path::new(".")]).unwrap();
+        let idx = repo.load_index().unwrap();
+        assert!(idx.entries.contains_key("keep.log"));
+        assert!(idx.entries.contains_key("sub/nested.log"));
+        assert_eq!(idx.entries["keep.log"].blob, sha256_id(b"v2\n"));
+        assert_eq!(idx.entries["sub/nested.log"].blob, sha256_id(b"nested-v2\n"));
+        assert!(!idx.entries.contains_key("untracked.log"));
+        assert!(!idx.entries.contains_key("gone.txt"));
+
+        // Staging "sub" directly must also keep sub/nested.log
+        fs::write(root.join("sub").join("nested.log"), "nested-v3\n").unwrap();
+        repo.stage_paths(&[Path::new("sub")]).unwrap();
+        let idx2 = repo.load_index().unwrap();
+        assert!(idx2.entries.contains_key("sub/nested.log"));
+        assert_eq!(idx2.entries["sub/nested.log"].blob, sha256_id(b"nested-v3\n"));
+    }
+
+    #[test]
+    fn status_untracked_is_deterministically_sorted() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = LocalRepo::init(root, "main").unwrap();
+
+        fs::create_dir_all(root.join("b_dir")).unwrap();
+        fs::write(root.join("z.txt"), "z").unwrap();
+        fs::write(root.join("a.txt"), "a").unwrap();
+        fs::write(root.join("b_dir").join("c.txt"), "c").unwrap();
+        fs::write(root.join("b_dir").join("a.txt"), "ba").unwrap();
+        fs::write(root.join("m.txt"), "m").unwrap();
+
+        let expected = vec![
+            "a.txt".to_string(),
+            "b_dir/a.txt".to_string(),
+            "b_dir/c.txt".to_string(),
+            "m.txt".to_string(),
+            "z.txt".to_string(),
+        ];
+        for _ in 0..5 {
+            assert_eq!(repo.status().unwrap().untracked, expected);
+        }
     }
 }
