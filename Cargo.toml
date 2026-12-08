@@ -17,7 +17,7 @@ clap = { version = "4", features = ["derive"] }
 diffy = "0.4"
 hex = "0.4"
 ignore = "0.4"
-keyring = "3"
+keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
 md-5 = "0.10"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
