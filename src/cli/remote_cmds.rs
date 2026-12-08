@@ -10,7 +10,7 @@ use crate::sync::lifecycle::{self, parse_drive_target, DriveTarget};
 use crate::sync::push;
 
 pub enum AuthAction {
-    Setup,
+    Setup { from_json: Option<PathBuf>, client_id: Option<String>, client_secret: Option<String> },
     Login,
     Logout,
     Status,
@@ -41,9 +41,15 @@ fn prompt(label: &str) -> SdResult<String> {
 pub async fn auth(action: AuthAction) -> SdResult<()> {
     let store = store()?;
     match action {
-        AuthAction::Setup => {
-            let id = prompt("OAuth client ID")?;
-            let secret = prompt("OAuth client secret")?;
+        AuthAction::Setup { from_json, client_id, client_secret } => {
+            let (id, secret) = match (from_json, client_id, client_secret) {
+                (Some(p), _, _) => {
+                    let c = OAuthFlow::parse_client_json(&std::fs::read(&p)?)?;
+                    (c.client_id, c.client_secret)
+                }
+                (None, Some(i), Some(s)) => (i, s),
+                _ => (prompt("OAuth client ID")?, prompt("OAuth client secret")?),
+            };
             OAuthFlow::setup_credentials(&store, &id, &secret)?;
             println!("Saved OAuth client credentials.");
         }

@@ -70,6 +70,16 @@ impl OAuthFlow {
         })
     }
 
+    /// Reads the `client_secret_*.json` downloaded from Google Cloud Console (Desktop app).
+    pub fn parse_client_json(bytes: &[u8]) -> SdResult<OAuthClientConfig> {
+        let v: serde_json::Value = serde_json::from_slice(bytes)?;
+        let app = v.get("installed").or_else(|| v.get("web")).unwrap_or(&v);
+        match (app["client_id"].as_str(), app["client_secret"].as_str()) {
+            (Some(id), Some(secret)) => Ok(OAuthClientConfig { client_id: id.into(), client_secret: secret.into() }),
+            _ => Err(SdError::Other("client JSON has no client_id/client_secret".into())),
+        }
+    }
+
     pub fn logout(store: &dyn TokenStore) -> SdResult<()> {
         store.clear_tokens()
     }
@@ -156,7 +166,8 @@ impl OAuthFlow {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let redirect = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
         let (url, state, verifier) = self.build_pkce_auth_url(&redirect)?;
-        eprintln!("Open this URL in your browser to sign in:\n\n{url}\n");
+        eprintln!("Opening your browser to sign in. If it does not open, visit:\n\n{url}\n");
+        open_browser(&url);
 
         let code = tokio::time::timeout(std::time::Duration::from_secs(LOGIN_TIMEOUT_SECS), wait_for_code(&listener, &state))
             .await
@@ -186,6 +197,20 @@ impl OAuthFlow {
         store.save_tokens(&fresh)?;
         Ok(fresh.access_token)
     }
+}
+
+/// Best-effort; the URL is always printed as a fallback.
+fn open_browser(url: &str) {
+    use std::process::{Command, Stdio};
+    let cmd = if cfg!(windows) {
+        // rundll32 passes the URL through untouched (cmd's `start` would split it on `&`).
+        Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+    } else if cfg!(target_os = "macos") {
+        Command::new("open").arg(url).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+    } else {
+        Command::new("xdg-open").arg(url).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+    };
+    let _ = cmd;
 }
 
 async fn wait_for_code(listener: &TcpListener, state: &str) -> SdResult<String> {
@@ -258,6 +283,13 @@ mod tests {
         assert_eq!(q["state"], state);
         assert_eq!(q["code_challenge"], URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())));
         assert_eq!(q["redirect_uri"], "http://127.0.0.1:5555");
+    }
+
+    #[test]
+    fn parse_client_json_accepts_installed_and_rejects_missing_fields() {
+        let cfg = OAuthFlow::parse_client_json(br#"{"installed":{"client_id":"cid.apps.googleusercontent.com","client_secret":"sec","redirect_uris":["http://localhost"]}}"#).unwrap();
+        assert_eq!((cfg.client_id.as_str(), cfg.client_secret.as_str()), ("cid.apps.googleusercontent.com", "sec"));
+        assert!(OAuthFlow::parse_client_json(br#"{"installed":{"client_id":"x"}}"#).is_err());
     }
 
     #[tokio::test]

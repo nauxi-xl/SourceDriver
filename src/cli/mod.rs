@@ -17,7 +17,15 @@ struct Cli {
 #[derive(Subcommand)]
 enum AuthCmd {
     /// Set the Google OAuth client ID/secret (Desktop app)
-    Setup,
+    Setup {
+        /// Path to the client_secret_*.json downloaded from Google Cloud Console
+        #[arg(long, conflicts_with_all = ["client_id", "client_secret"])]
+        from_json: Option<PathBuf>,
+        #[arg(long, requires = "client_secret")]
+        client_id: Option<String>,
+        #[arg(long, requires = "client_id")]
+        client_secret: Option<String>,
+    },
     /// Sign in with Google (opens a loopback + PKCE flow)
     Login,
     /// Forget stored tokens
@@ -133,7 +141,7 @@ enum Cmd {
 pub async fn run() -> SdResult<()> {
     match Cli::parse().command {
         Cmd::Auth { action } => remote_cmds::auth(match action {
-            AuthCmd::Setup => remote_cmds::AuthAction::Setup,
+            AuthCmd::Setup { from_json, client_id, client_secret } => remote_cmds::AuthAction::Setup { from_json, client_id, client_secret },
             AuthCmd::Login => remote_cmds::AuthAction::Login,
             AuthCmd::Logout => remote_cmds::AuthAction::Logout,
             AuthCmd::Status => remote_cmds::AuthAction::Status,
