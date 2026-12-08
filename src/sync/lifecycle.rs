@@ -234,6 +234,14 @@ pub async fn run_doctor(repo: &LocalRepo, client: Option<&dyn DriveClient>, reco
         if let Err(e) = scan_live_tree(client, &folder, &repo.ignore_matcher()?, meta.gdoc_mode).await {
             issues.push(format!("Drive live tree problem: {e}"));
         }
+        if let Some(p) = crate::sync::publish::read_pending(repo)? {
+            if recover {
+                crate::sync::publish::publish_resume(repo, client).await?;
+                notes.push(format!("recovered interrupted publish of {} on '{}'", p.commit, p.branch));
+            } else {
+                issues.push(format!("interrupted publish of {} on '{}'; run `sd publish --resume`", p.commit, p.branch));
+            }
+        }
         if let Some((_, lock, expired)) = inspect_lock(client, &sd.id, Utc::now()).await? {
             match (&lock.in_progress_target_commit, expired) {
                 (Some(t), true) if recover => {
@@ -241,7 +249,7 @@ pub async fn run_doctor(repo: &LocalRepo, client: Option<&dyn DriveClient>, reco
                     notes.push(format!("recovered interrupted push of {t} by '{}'", lock.owner));
                 }
                 (Some(t), true) => issues.push(format!(
-                    "interrupted push by '{}' targeting {t}; run `sd doctor --recover` or `sd push --resume`",
+                    "interrupted push by '{}' targeting {t}; run `sd doctor --recover` or `sd publish --resume`",
                     lock.owner
                 )),
                 (_, false) => notes.push(format!("lock held by '{}' until {}", lock.owner, lock.expires_at)),
@@ -365,5 +373,22 @@ mod tests {
         let rep = run_doctor(&env.repo, Some(&env.alice), true).await.unwrap();
         assert!(rep.ok, "{rep:?}");
         assert_eq!(unlock_remote(&env.repo, &env.alice, false).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_and_recovers_interrupted_publish() {
+        let env = env().await;
+        commit_files(&env, &[("a.txt", "0")], "base");
+        push(&env.repo, &env.alice, false).await.unwrap();
+        commit_files(&env, &[("a.txt", "1")], "d1");
+        env.alice.fail_after_n_writes(Some(env.alice.write_count() + 4));
+        assert!(crate::sync::publish::publish(&env.repo, &env.alice, "P", None).await.is_err());
+        env.alice.fail_after_n_writes(None);
+
+        let report = run_doctor(&env.repo, Some(&env.alice), false).await.unwrap();
+        assert!(report.issues.iter().any(|i| i.contains("sd publish --resume")), "{report:?}");
+        let report = run_doctor(&env.repo, Some(&env.alice), true).await.unwrap();
+        assert!(report.notes.iter().any(|n| n.contains("recovered interrupted publish")), "{report:?}");
+        assert!(crate::sync::publish::read_pending(&env.repo).unwrap().is_none());
     }
 }
