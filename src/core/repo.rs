@@ -1273,7 +1273,7 @@ fn scan_dir_files(
     Ok(())
 }
 
-fn collect_branch_refs(
+pub(crate) fn collect_branch_refs(
     base_dir: &Path,
     cur_dir: &Path,
     current_branch: &Option<String>,

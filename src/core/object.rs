@@ -141,6 +141,8 @@ pub enum CommitSource {
     Cli,
     #[serde(rename = "drive-web")]
     DriveWeb,
+    #[serde(rename = "publish")]
+    Publish,
 }
 
 /// Content-addressed commit object.
