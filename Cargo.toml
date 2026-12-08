@@ -9,7 +9,6 @@ name = "sd"
 path = "src/main.rs"
 
 [dependencies]
-anyhow = "1"
 async-trait = "0.1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
@@ -37,5 +36,3 @@ assert_cmd = "2"
 predicates = "3"
 tempfile = "3"
 
-[lints.cargo]
-unused_dependencies = "allow"

@@ -1,0 +1,140 @@
+use std::path::{Path, PathBuf};
+
+use crate::core::merge::{merge_commit, MergeOutcome};
+use crate::core::object::CommitSource;
+use crate::core::repo::LocalRepo;
+use crate::error::{SdError, SdResult};
+
+fn open() -> SdResult<LocalRepo> {
+    LocalRepo::open(&std::env::current_dir()?)
+}
+
+pub fn init() -> SdResult<()> {
+    let cwd = std::env::current_dir()?;
+    LocalRepo::init(&cwd, "main")?;
+    println!("Initialized empty sd repository in {}", cwd.join(".sd").display());
+    Ok(())
+}
+
+pub fn status() -> SdResult<()> {
+    let s = open()?.status()?;
+    match &s.branch {
+        Some(b) => println!("On branch {b}"),
+        None => println!("HEAD detached"),
+    }
+    if !s.conflicts.is_empty() {
+        println!("\nUnmerged paths (fix, `sd add`, then `sd commit`):");
+        s.conflicts.iter().for_each(|p| println!("  both modified: {p}"));
+    }
+    if !s.staged.is_empty() {
+        println!("\nChanges to be committed:");
+        s.staged.added.iter().for_each(|e| println!("  new file:   {}", e.path));
+        s.staged.modified.iter().for_each(|(_, e)| println!("  modified:   {}", e.path));
+        s.staged.deleted.iter().for_each(|e| println!("  deleted:    {}", e.path));
+    }
+    if !s.unstaged_modified.is_empty() || !s.unstaged_deleted.is_empty() {
+        println!("\nChanges not staged for commit:");
+        s.unstaged_modified.iter().for_each(|p| println!("  modified:   {p}"));
+        s.unstaged_deleted.iter().for_each(|p| println!("  deleted:    {p}"));
+    }
+    if !s.untracked.is_empty() {
+        println!("\nUntracked files:");
+        s.untracked.iter().for_each(|p| println!("  {p}"));
+    }
+    if s.staged.is_empty() && s.unstaged_modified.is_empty() && s.unstaged_deleted.is_empty() && s.untracked.is_empty() && s.conflicts.is_empty() {
+        println!("nothing to commit, working tree clean");
+    }
+    Ok(())
+}
+
+fn as_refs(paths: &[PathBuf]) -> Vec<&Path> {
+    paths.iter().map(PathBuf::as_path).collect()
+}
+
+pub fn add(paths: &[PathBuf]) -> SdResult<()> {
+    open()?.stage_paths(&as_refs(paths))
+}
+
+pub fn rm(paths: &[PathBuf], cached: bool) -> SdResult<()> {
+    open()?.remove_paths(&as_refs(paths), cached)
+}
+
+pub fn diff(staged: bool) -> SdResult<()> {
+    let repo = open()?;
+    print!("{}", if staged { repo.diff_staged()? } else { repo.diff_worktree()? });
+    Ok(())
+}
+
+pub fn commit(message: &str) -> SdResult<()> {
+    let oid = open()?.commit(message, None)?;
+    println!("[{}] {}", &oid.as_str()[..7], message.lines().next().unwrap_or(""));
+    Ok(())
+}
+
+pub fn log(oneline: bool, n: Option<usize>) -> SdResult<()> {
+    for (oid, c) in open()?.log(n.unwrap_or(usize::MAX))? {
+        let tag = if c.source == CommitSource::DriveWeb { " [drive-web]" } else { "" };
+        if oneline {
+            println!("{}{tag} {}", &oid.as_str()[..7], c.message.lines().next().unwrap_or(""));
+        } else {
+            println!("commit {oid}{tag}\nAuthor: {} <{}>\nDate:   {}\n\n    {}\n", c.author.name, c.author.email, c.timestamp, c.message.replace('\n', "\n    "));
+        }
+    }
+    Ok(())
+}
+
+pub fn branch(name: Option<String>, delete: Option<String>) -> SdResult<()> {
+    let repo = open()?;
+    match (name, delete) {
+        (_, Some(d)) => {
+            repo.delete_branch(&d)?;
+            println!("Deleted branch {d}");
+        }
+        (Some(n), None) => {
+            repo.create_branch(&n, None)?;
+        }
+        (None, None) => {
+            for (name, _, current) in repo.list_branches()? {
+                println!("{} {name}", if current { "*" } else { " " });
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn checkout(create: bool, target: &str) -> SdResult<()> {
+    let oid = open()?.checkout(target, create)?;
+    println!("Switched to {target} ({})", &oid.as_str()[..7]);
+    Ok(())
+}
+
+pub fn merge(branch: &str, allow_unrelated: bool) -> SdResult<()> {
+    let repo = open()?;
+    let target = repo
+        .read_ref(&format!("refs/heads/{branch}"))?
+        .ok_or_else(|| SdError::Other(format!("unknown branch '{branch}'")))?;
+    let before = repo.resolve_head_commit()?;
+    match merge_commit(&repo, &target, allow_unrelated, None)? {
+        MergeOutcome::FastForward(o) if Some(&o) == before.as_ref() => {
+            println!("Already up to date.");
+            Ok(())
+        }
+        outcome => print_merge(outcome),
+    }
+}
+
+/// Prints a merge outcome; conflicts become an error so the exit code is non-zero.
+fn print_merge(outcome: MergeOutcome) -> SdResult<()> {
+    match outcome {
+        MergeOutcome::FastForward(oid) => println!("Fast-forward to {}", &oid.as_str()[..7]),
+        MergeOutcome::Clean(oid) => println!("Merge made: {}", &oid.as_str()[..7]),
+        MergeOutcome::Conflicted(c) => {
+            for x in &c {
+                println!("CONFLICT ({:?}): {}", x.kind, x.path);
+            }
+            println!("Fix conflicts, run `sd add <file>` then `sd commit`.");
+            return Err(SdError::MergeConflicts(c.into_iter().map(|x| x.path).collect()));
+        }
+    }
+    Ok(())
+}
