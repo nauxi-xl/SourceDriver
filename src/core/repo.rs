@@ -350,6 +350,8 @@ impl LocalRepo {
     pub fn stage_paths(&self, paths: &[&Path]) -> SdResult<()> {
         let mut index = self.load_index()?;
         let ignore = self.ignore_matcher()?;
+        let conflict_paths: HashSet<String> =
+            self.read_conflict_paths()?.into_iter().collect();
         let mut resolved_paths = HashSet::new();
 
         for path in paths {
@@ -378,7 +380,10 @@ impl LocalRepo {
                             &mut resolved_paths,
                         )?;
                     } else if abs.is_file() {
-                        if !ignore.is_ignored(&rel, false) || index.entries.contains_key(&rel) {
+                        if !ignore.is_ignored(&rel, false)
+                            || index.entries.contains_key(&rel)
+                            || conflict_paths.contains(&rel)
+                        {
                             self.stage_single_file(&rel, &mut index)?;
                             resolved_paths.insert(rel);
                         }
@@ -399,6 +404,12 @@ impl LocalRepo {
                             index.entries.remove(&k);
                             resolved_paths.insert(k);
                             matched_deleted = true;
+                        }
+                        for c in &conflict_paths {
+                            if c == &rel || c.starts_with(&prefix) {
+                                resolved_paths.insert(c.clone());
+                                matched_deleted = true;
+                            }
                         }
                         if !matched_deleted {
                             return Err(SdError::Other(format!(
@@ -424,7 +435,9 @@ impl LocalRepo {
     /// Removes tracked paths from the index (and from disk unless `cached_only` is true).
     pub fn remove_paths(&self, paths: &[&Path], cached_only: bool) -> SdResult<()> {
         let mut index = self.load_index()?;
+        let conflict_paths = self.read_conflict_paths()?;
         let mut to_remove = Vec::new();
+        let mut conflict_only_resolved = Vec::new();
 
         for path in paths {
             let rel = match self.resolve_input_path(path)? {
@@ -443,12 +456,18 @@ impl LocalRepo {
                 .filter(|k| *k == &rel || k.starts_with(&prefix))
                 .cloned()
                 .collect();
-            if matched.is_empty() {
+            let matched_conflicts: Vec<String> = conflict_paths
+                .iter()
+                .filter(|c| *c == &rel || c.starts_with(&prefix))
+                .cloned()
+                .collect();
+            if matched.is_empty() && matched_conflicts.is_empty() {
                 return Err(SdError::Other(format!(
                     "pathspec '{rel}' did not match any tracked files"
                 )));
             }
             to_remove.extend(matched);
+            conflict_only_resolved.extend(matched_conflicts);
         }
 
         let mut removed_set = HashSet::new();
@@ -463,6 +482,7 @@ impl LocalRepo {
             }
             removed_set.insert(rel);
         }
+        removed_set.extend(conflict_only_resolved);
 
         self.save_index(&index)?;
         self.clear_resolved_conflicts(&removed_set)?;
@@ -637,16 +657,7 @@ impl LocalRepo {
             source: CommitSource::Cli,
         };
         let commit_oid = self.store.write_commit(&commit)?;
-
-        match self.head()? {
-            HeadState::Branch(branch) => {
-                self.write_ref(&format!("refs/heads/{branch}"), &commit_oid)?;
-            }
-            HeadState::Detached(_) => {
-                self.set_head(&HeadState::Detached(commit_oid.clone()))?;
-            }
-        }
-
+        self.advance_head(&commit_oid)?;
         self.clear_merge_state()?;
         Ok(commit_oid)
     }
@@ -843,40 +854,18 @@ impl LocalRepo {
             touched.insert(e.path.as_str(), None);
         }
 
+        let deleted_paths: HashSet<&str> = diff.deleted.iter().map(|e| e.path.as_str()).collect();
         let mut dirty_paths = Vec::new();
         for (&path, &target_opt) in &touched {
             let base_opt = base_map.get(path).copied();
             let idx_opt = index.entries.get(path);
-
-            let staged_dirty = match (base_opt, idx_opt) {
-                (Some(b), Some(i)) => b.blob != i.blob || b.executable != i.executable,
-                (Some(_), None) | (None, Some(_)) => true,
-                (None, None) => false,
-            };
-            if staged_dirty {
-                dirty_paths.push(path.to_string());
-                continue;
-            }
-
-            let disk_path = rel_to_os_path(&self.root, path);
-            let worktree_dirty = match idx_opt {
-                Some(i) => {
-                    if !disk_path.is_file() {
-                        true
-                    } else {
-                        let bytes = fs::read(&disk_path)?;
-                        let exec = is_file_executable(&disk_path, i.executable);
-                        bytes.len() as u64 != i.size
-                            || sha256_id(&bytes) != i.blob
-                            || exec != i.executable
-                    }
-                }
-                None => {
-                    target_opt.is_some()
-                        && (disk_path.exists() || has_blocking_file_ancestor(&self.root, path))
-                }
-            };
-            if worktree_dirty {
+            if self.is_path_dirty_for_transition(
+                path,
+                base_opt,
+                idx_opt,
+                target_opt.is_some(),
+                &deleted_paths,
+            )? {
                 dirty_paths.push(path.to_string());
             }
         }
@@ -1032,7 +1021,55 @@ impl LocalRepo {
         Ok(out.into_keys().collect())
     }
 
-    fn load_tree_for_commit(&self, commit_oid: Option<&ObjectId>) -> SdResult<Tree> {
+    pub(crate) fn is_path_dirty_for_transition(
+        &self,
+        path: &str,
+        base_opt: Option<&TreeEntry>,
+        idx_opt: Option<&IndexEntry>,
+        will_write_to_disk: bool,
+        deleted_paths: &HashSet<&str>,
+    ) -> SdResult<bool> {
+        let staged_dirty = match (base_opt, idx_opt) {
+            (Some(b), Some(i)) => b.blob != i.blob || b.executable != i.executable,
+            (Some(_), None) | (None, Some(_)) => true,
+            (None, None) => false,
+        };
+        if staged_dirty {
+            return Ok(true);
+        }
+
+        let disk_path = rel_to_os_path(&self.root, path);
+        let worktree_dirty = match idx_opt {
+            Some(i) => {
+                if !disk_path.is_file() {
+                    true
+                } else {
+                    let bytes = fs::read(&disk_path)?;
+                    let exec = is_file_executable(&disk_path, i.executable);
+                    bytes.len() as u64 != i.size
+                        || sha256_id(&bytes) != i.blob
+                        || exec != i.executable
+                }
+            }
+            None => {
+                will_write_to_disk
+                    && (disk_path.exists()
+                        || has_blocking_file_ancestor(&self.root, path, deleted_paths))
+            }
+        };
+        Ok(worktree_dirty)
+    }
+
+    pub(crate) fn advance_head(&self, commit_oid: &ObjectId) -> SdResult<()> {
+        match self.head()? {
+            HeadState::Branch(branch) => {
+                self.write_ref(&format!("refs/heads/{branch}"), commit_oid)
+            }
+            HeadState::Detached(_) => self.set_head(&HeadState::Detached(commit_oid.clone())),
+        }
+    }
+
+    pub(crate) fn load_tree_for_commit(&self, commit_oid: Option<&ObjectId>) -> SdResult<Tree> {
         match commit_oid {
             Some(oid) => {
                 let commit = self.store.read_commit(oid)?;
@@ -1076,7 +1113,7 @@ impl LocalRepo {
         Ok(path)
     }
 
-    fn read_merge_head(&self) -> SdResult<Option<ObjectId>> {
+    pub(crate) fn read_merge_head(&self) -> SdResult<Option<ObjectId>> {
         let path = self.sd_dir.join("MERGE_HEAD");
         if !path.is_file() {
             return Ok(None);
@@ -1085,7 +1122,21 @@ impl LocalRepo {
         Ok(Some(ObjectId::parse(raw.trim())?))
     }
 
-    fn read_conflict_paths(&self) -> SdResult<Vec<String>> {
+    pub(crate) fn write_merge_state(
+        &self,
+        merge_head: &ObjectId,
+        conflicts_json: &[u8],
+    ) -> SdResult<()> {
+        merge_head.validate()?;
+        atomic_write(
+            &self.sd_dir.join("MERGE_HEAD"),
+            format!("{merge_head}\n").as_bytes(),
+        )?;
+        atomic_write(&self.sd_dir.join("merge_conflicts.json"), conflicts_json)?;
+        Ok(())
+    }
+
+    pub(crate) fn read_conflict_paths(&self) -> SdResult<Vec<String>> {
         let path = self.sd_dir.join("merge_conflicts.json");
         if !path.is_file() {
             return Ok(Vec::new());
@@ -1229,19 +1280,24 @@ fn is_implicit_sd_or_git(rel_posix: &str) -> bool {
         || rel_posix.starts_with(".git/")
 }
 
-fn has_blocking_file_ancestor(root: &Path, rel_posix: &str) -> bool {
+fn has_blocking_file_ancestor(root: &Path, rel_posix: &str, deleted_paths: &HashSet<&str>) -> bool {
     let mut cur = root.to_path_buf();
+    let mut prefix = String::new();
     let mut segs = rel_posix.split('/').peekable();
     while let Some(seg) = segs.next() {
         cur.push(seg);
-        if segs.peek().is_some() && cur.is_file() {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(seg);
+        if segs.peek().is_some() && cur.is_file() && !deleted_paths.contains(prefix.as_str()) {
             return true;
         }
     }
     false
 }
 
-fn rel_to_os_path(root: &Path, rel_posix: &str) -> PathBuf {
+pub(crate) fn rel_to_os_path(root: &Path, rel_posix: &str) -> PathBuf {
     let mut path = root.to_path_buf();
     for seg in rel_posix.split('/') {
         path.push(seg);
@@ -1249,7 +1305,7 @@ fn rel_to_os_path(root: &Path, rel_posix: &str) -> PathBuf {
     path
 }
 
-fn prune_empty_parents(file_path: &Path, stop_at: &Path) {
+pub(crate) fn prune_empty_parents(file_path: &Path, stop_at: &Path) {
     let mut cur = file_path.parent();
     while let Some(dir) = cur {
         if dir == stop_at {
@@ -1262,7 +1318,7 @@ fn prune_empty_parents(file_path: &Path, stop_at: &Path) {
     }
 }
 
-fn atomic_write(target: &Path, bytes: &[u8]) -> SdResult<()> {
+pub(crate) fn atomic_write(target: &Path, bytes: &[u8]) -> SdResult<()> {
     let parent = target
         .parent()
         .ok_or_else(|| SdError::Other("invalid target path".into()))?;
@@ -1293,7 +1349,7 @@ fn is_file_executable(path: &Path, existing_hint: bool) -> bool {
     }
 }
 
-fn set_file_executable(path: &Path, executable: bool) -> SdResult<()> {
+pub(crate) fn set_file_executable(path: &Path, executable: bool) -> SdResult<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

@@ -1,5 +1,6 @@
 pub mod diff;
 pub mod ignore;
+pub mod merge;
 pub mod object;
 pub mod path;
 pub mod repo;
