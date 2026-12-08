@@ -67,28 +67,32 @@ enum Cmd {
         #[arg(long)]
         remote: bool,
     },
-    /// Stage changes and mark conflicts resolved
-    Add {
+    /// Mark conflicted paths as resolved after a merge
+    Resolve {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
-    /// Unstage / remove files
+    /// Delete files from the working tree
     Rm {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
-        #[arg(long)]
-        cached: bool,
     },
-    /// Show differences
-    Diff {
-        #[arg(long)]
-        staged: bool,
-    },
-    /// Record staged changes
+    /// Show uncommitted changes
+    Diff,
+    /// Record every change in the working tree as a new draft
     Commit {
         #[arg(short = 'm', long)]
         message: String,
     },
+    /// Fold uncommitted changes (and optionally a new message) into the top draft
+    Amend {
+        #[arg(short = 'm', long)]
+        message: Option<String>,
+    },
+    /// Drop the top draft, keeping its changes in the working tree
+    Uncommit,
+    /// List unpublished drafts on the current branch
+    Drafts,
     /// Show history
     Log {
         #[arg(long)]
@@ -121,8 +125,14 @@ enum Cmd {
         #[arg(long = "allow-unrelated-histories")]
         allow_unrelated: bool,
     },
-    /// Publish commits to Drive
-    Push {
+    /// Squash all drafts into one commit and publish it to Drive
+    Publish {
+        /// Title of the published change
+        #[arg(short = 'm', long, required_unless_present = "resume")]
+        message: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        /// Finish an interrupted publish
         #[arg(long)]
         resume: bool,
     },
@@ -164,17 +174,22 @@ pub async fn run() -> SdResult<()> {
             }
             Ok(())
         }
-        Cmd::Add { paths } => local_cmds::add(&paths),
-        Cmd::Rm { paths, cached } => local_cmds::rm(&paths, cached),
-        Cmd::Diff { staged } => local_cmds::diff(staged),
+        Cmd::Resolve { paths } => local_cmds::resolve(&paths),
+        Cmd::Rm { paths } => local_cmds::rm(&paths),
+        Cmd::Diff => local_cmds::diff(),
         Cmd::Commit { message } => local_cmds::commit(&message),
+        Cmd::Amend { message } => local_cmds::amend(message.as_deref()),
+        Cmd::Uncommit => local_cmds::uncommit(),
+        Cmd::Drafts => local_cmds::drafts(),
         Cmd::Log { oneline, n } => local_cmds::log(oneline, n),
         Cmd::Branch { name, delete } => local_cmds::branch(name, delete),
         Cmd::Checkout { create, target } => local_cmds::checkout(create, &target),
         Cmd::Merge { branch, allow_unrelated } => local_cmds::merge(&branch, allow_unrelated),
         Cmd::Fetch => remote_cmds::fetch().await,
         Cmd::Pull { allow_unrelated } => remote_cmds::pull(allow_unrelated).await,
-        Cmd::Push { resume } => remote_cmds::push(resume).await,
+        Cmd::Publish { message, description, resume } => {
+            remote_cmds::publish(message.as_deref(), description.as_deref(), resume).await
+        }
         Cmd::Unlock { force } => remote_cmds::unlock(force).await,
         Cmd::Doctor { recover } => remote_cmds::doctor(recover).await,
     }

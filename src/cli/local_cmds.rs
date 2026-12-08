@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::core::merge::{merge_commit, MergeOutcome};
-use crate::core::object::CommitSource;
+use crate::core::object::{CommitSource, ObjectId};
 use crate::core::repo::LocalRepo;
 use crate::error::{SdError, SdResult};
 
@@ -17,32 +17,30 @@ pub fn init() -> SdResult<()> {
 }
 
 pub fn status() -> SdResult<()> {
-    let s = open()?.status()?;
+    let repo = open()?;
+    let s = repo.status()?;
     match &s.branch {
         Some(b) => println!("On branch {b}"),
         None => println!("HEAD detached"),
     }
     if !s.conflicts.is_empty() {
-        println!("\nUnmerged paths (fix, `sd add`, then `sd commit`):");
+        println!("\nUnmerged paths (fix, `sd resolve <path>`, then `sd commit`):");
         s.conflicts.iter().for_each(|p| println!("  both modified: {p}"));
     }
-    if !s.staged.is_empty() {
-        println!("\nChanges to be committed:");
-        s.staged.added.iter().for_each(|e| println!("  new file:   {}", e.path));
-        s.staged.modified.iter().for_each(|(_, e)| println!("  modified:   {}", e.path));
-        s.staged.deleted.iter().for_each(|e| println!("  deleted:    {}", e.path));
+    let ch = repo.worktree_changes()?;
+    if ch.is_empty() {
+        if s.conflicts.is_empty() {
+            println!("nothing to commit, working tree clean");
+        }
+    } else {
+        println!("\nChanges (will be included in the next `sd commit`):");
+        ch.added.iter().for_each(|p| println!("  new file:   {p}"));
+        ch.modified.iter().for_each(|p| println!("  modified:   {p}"));
+        ch.deleted.iter().for_each(|p| println!("  deleted:    {p}"));
     }
-    if !s.unstaged_modified.is_empty() || !s.unstaged_deleted.is_empty() {
-        println!("\nChanges not staged for commit:");
-        s.unstaged_modified.iter().for_each(|p| println!("  modified:   {p}"));
-        s.unstaged_deleted.iter().for_each(|p| println!("  deleted:    {p}"));
-    }
-    if !s.untracked.is_empty() {
-        println!("\nUntracked files:");
-        s.untracked.iter().for_each(|p| println!("  {p}"));
-    }
-    if s.staged.is_empty() && s.unstaged_modified.is_empty() && s.unstaged_deleted.is_empty() && s.untracked.is_empty() && s.conflicts.is_empty() {
-        println!("nothing to commit, working tree clean");
+    let n = repo.drafts()?.len();
+    if n > 0 {
+        println!("\n{n} draft(s) not published; run `sd publish -m <title>`");
     }
     Ok(())
 }
@@ -51,29 +49,69 @@ fn as_refs(paths: &[PathBuf]) -> Vec<&Path> {
     paths.iter().map(PathBuf::as_path).collect()
 }
 
-pub fn add(paths: &[PathBuf]) -> SdResult<()> {
+pub fn resolve(paths: &[PathBuf]) -> SdResult<()> {
     open()?.stage_paths(&as_refs(paths))
 }
 
-pub fn rm(paths: &[PathBuf], cached: bool) -> SdResult<()> {
-    open()?.remove_paths(&as_refs(paths), cached)
+pub fn rm(paths: &[PathBuf]) -> SdResult<()> {
+    open()?.remove_paths(&as_refs(paths), false)
 }
 
-pub fn diff(staged: bool) -> SdResult<()> {
-    let repo = open()?;
-    print!("{}", if staged { repo.diff_staged()? } else { repo.diff_worktree()? });
+pub fn diff() -> SdResult<()> {
+    print!("{}", open()?.diff_head_worktree()?);
     Ok(())
 }
 
-pub fn commit(message: &str) -> SdResult<()> {
-    let oid = open()?.commit(message, None)?;
+fn print_commit(oid: &ObjectId, message: &str) {
     println!("[{}] {}", &oid.as_str()[..7], message.lines().next().unwrap_or(""));
+}
+
+pub fn commit(message: &str) -> SdResult<()> {
+    print_commit(&open()?.commit_all(message)?, message);
+    Ok(())
+}
+
+pub fn amend(message: Option<&str>) -> SdResult<()> {
+    let repo = open()?;
+    let oid = repo.amend(message)?;
+    print_commit(&oid, &repo.store().read_commit(&oid)?.message);
+    Ok(())
+}
+
+pub fn uncommit() -> SdResult<()> {
+    let oid = open()?.uncommit()?;
+    println!("HEAD is now {}; the dropped draft's changes are uncommitted", &oid.as_str()[..7]);
+    Ok(())
+}
+
+pub fn drafts() -> SdResult<()> {
+    let repo = open()?;
+    let drafts = repo.drafts()?;
+    if drafts.is_empty() {
+        println!("no drafts");
+        return Ok(());
+    }
+    for (oid, c) in &drafts {
+        print_commit(oid, &c.message);
+    }
+    let base = repo.public_frontier()?;
+    if base.is_empty() {
+        println!("public base: (none)");
+    }
+    base.iter().for_each(|o| println!("public base: {}", &o.as_str()[..7]));
     Ok(())
 }
 
 pub fn log(oneline: bool, n: Option<usize>) -> SdResult<()> {
-    for (oid, c) in open()?.log(n.unwrap_or(usize::MAX))? {
-        let tag = if c.source == CommitSource::DriveWeb { " [drive-web]" } else { "" };
+    let repo = open()?;
+    let published = repo.published_commits()?;
+    for (oid, c) in repo.log(n.unwrap_or(usize::MAX))? {
+        let tag = match c.source {
+            CommitSource::DriveWeb => " [drive-web]",
+            CommitSource::Publish => " [publish]",
+            CommitSource::Cli if !published.contains(&oid) => " [draft]",
+            CommitSource::Cli => "",
+        };
         if oneline {
             println!("{}{tag} {}", &oid.as_str()[..7], c.message.lines().next().unwrap_or(""));
         } else {
@@ -132,7 +170,7 @@ fn print_merge(outcome: MergeOutcome) -> SdResult<()> {
             for x in &c {
                 println!("CONFLICT ({:?}): {}", x.kind, x.path);
             }
-            println!("Fix conflicts, run `sd add <file>` then `sd commit`.");
+            println!("Fix conflicts, run `sd resolve <file>` then `sd commit`.");
             return Err(SdError::MergeConflicts(c.into_iter().map(|x| x.path).collect()));
         }
     }

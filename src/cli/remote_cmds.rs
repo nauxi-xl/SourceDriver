@@ -7,7 +7,7 @@ use crate::drive::{DriveClient, HttpDriveClient};
 use crate::error::{SdError, SdResult};
 use crate::sync::fetch_pull::{self, PullOutcome};
 use crate::sync::lifecycle::{self, parse_drive_target, DriveTarget};
-use crate::sync::push;
+use crate::sync::publish;
 
 pub enum AuthAction {
     Setup { from_json: Option<PathBuf>, client_id: Option<String>, client_secret: Option<String> },
@@ -142,19 +142,30 @@ pub async fn pull(allow_unrelated: bool) -> SdResult<()> {
         PullOutcome::Merged(o) => println!("Merged: {}", &o.as_str()[..7]),
         PullOutcome::Conflicted(c) => {
             c.iter().for_each(|x| println!("CONFLICT ({:?}): {}", x.kind, x.path));
-            println!("Fix conflicts, run `sd add <file>` then `sd commit`.");
+            println!("Fix conflicts, run `sd resolve <file>` then `sd commit`.");
             return Err(SdError::MergeConflicts(c.into_iter().map(|x| x.path).collect()));
         }
     }
     Ok(())
 }
 
-pub async fn push(resume: bool) -> SdResult<()> {
-    let r = push::push(&repo()?, &client().await?, resume).await?;
+pub async fn publish(title: Option<&str>, description: Option<&str>, resume: bool) -> SdResult<()> {
+    let repo = repo()?;
+    let client = client().await?;
+    let r = if resume {
+        publish::publish_resume(&repo, &client).await?
+    } else {
+        publish::publish(&repo, &client, title.unwrap_or_default(), description).await?
+    };
+    let p = &r.push;
     println!(
-        "Pushed {} to {} (live tree: {} created, {} updated, {} moved, {} trashed)",
-        &r.commit.as_str()[..7], r.branch, r.live_files_created, r.live_files_updated, r.live_files_moved, r.live_files_trashed
+        "Published {} draft(s) as {} to {} (live tree: {} created, {} updated, {} moved, {} trashed)",
+        r.drafts_folded, &p.commit.as_str()[..7], p.branch, p.live_files_created, p.live_files_updated, p.live_files_moved, p.live_files_trashed
     );
+    // A lock-only resume (no local pending publish) has no local branch to move.
+    if r.drafts_folded > 0 && !r.branch_updated {
+        println!("warning: local branch moved during publish; run `sd pull` to sync it");
+    }
     Ok(())
 }
 
