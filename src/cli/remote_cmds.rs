@@ -158,9 +158,13 @@ pub async fn publish(title: Option<&str>, description: Option<&str>, resume: boo
         publish::publish(&repo, &client, title.unwrap_or_default(), description).await?
     };
     let p = &r.push;
+    let what = match r.drafts_folded {
+        0 => format!("Published {}", &p.commit.as_str()[..7]),
+        n => format!("Published {n} draft(s) as {}", &p.commit.as_str()[..7]),
+    };
     println!(
-        "Published {} draft(s) as {} to {} (live tree: {} created, {} updated, {} moved, {} trashed)",
-        r.drafts_folded, &p.commit.as_str()[..7], p.branch, p.live_files_created, p.live_files_updated, p.live_files_moved, p.live_files_trashed
+        "{what} to {} (live tree: {} created, {} updated, {} moved, {} trashed)",
+        p.branch, p.live_files_created, p.live_files_updated, p.live_files_moved, p.live_files_trashed
     );
     // A lock-only resume (no local pending publish) has no local branch to move.
     if r.drafts_folded > 0 && !r.branch_updated {

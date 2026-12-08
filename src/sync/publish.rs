@@ -64,12 +64,32 @@ pub async fn publish(repo: &LocalRepo, client: &dyn DriveClient, title: &str, de
             return Err(SdError::DivergedRemote);
         }
     }
+    if let Some(r) = publish_published_head(repo, client, &branch).await? {
+        return Ok(r);
+    }
     let (commit, drafts_folded) = repo.build_publish_commit(title, description)?;
     let draft_head = repo.resolve_head_commit()?.ok_or_else(|| SdError::Other("nothing to publish".into()))?;
     let pending = PendingPublish { branch: branch.clone(), draft_head, commit: commit.clone(), drafts_folded };
     write_pending(repo, &pending)?;
     let result = push_commit(repo, client, &branch, &commit).await;
     finish(repo, &pending, result)
+}
+
+/// With no drafts but a `HEAD` that is already published elsewhere (e.g. a fast-forward merge
+/// onto a published branch), moves the remote branch to `HEAD` without a new commit.
+async fn publish_published_head(repo: &LocalRepo, client: &dyn DriveClient, branch: &str) -> SdResult<Option<PublishResult>> {
+    let Some(head) = repo.resolve_head_commit()? else {
+        return Ok(None);
+    };
+    let remote = repo.read_ref(&format!("refs/remotes/drive/{branch}"))?;
+    if remote.as_ref() == Some(&head) || !repo.drafts()?.is_empty() || !repo.published_commits()?.contains(&head) {
+        return Ok(None);
+    }
+    if !repo.worktree_changes()?.is_empty() {
+        return Err(SdError::Other("uncommitted changes; run `sd commit` or `sd amend` first".into()));
+    }
+    let push = push_commit(repo, client, branch, &head).await?;
+    Ok(Some(PublishResult { push, drafts_folded: 0, branch_updated: false }))
 }
 
 /// Finishes an interrupted publish recorded in `.sd/PUBLISH_PENDING`, or else an interrupted
@@ -85,12 +105,33 @@ pub async fn publish_resume(repo: &LocalRepo, client: &dyn DriveClient) -> SdRes
         inspect_lock(client, &sd.id, Utc::now()).await?,
         Some((_, lock, _)) if lock.in_progress_target_commit.as_ref() == Some(&pending.commit)
     );
-    let result = if marked {
+    let mut result = if marked {
         push(repo, client, true).await
     } else {
         push_commit(repo, client, &pending.branch, &pending.commit).await
     };
+    if matches!(result, Err(SdError::DivergedRemote)) && already_landed(repo, client, &pending).await? {
+        result = Ok(PushResult {
+            branch: pending.branch.clone(),
+            commit: pending.commit.clone(),
+            pack_id: None,
+            live_files_updated: 0,
+            live_files_created: 0,
+            live_files_moved: 0,
+            live_files_trashed: 0,
+        });
+    }
     finish(repo, &pending, result)
+}
+
+/// True if an earlier attempt already put `pending.commit` into the remote branch's history
+/// (it crashed after Drive was updated but before the local branch moved).
+async fn already_landed(repo: &LocalRepo, client: &dyn DriveClient, pending: &PendingPublish) -> SdResult<bool> {
+    fetch(repo, client).await?;
+    Ok(match repo.read_ref(&format!("refs/remotes/drive/{}", pending.branch))? {
+        Some(remote) => repo.find_lca(&pending.commit, &remote)?.as_ref() == Some(&pending.commit),
+        None => false,
+    })
 }
 
 fn finish(repo: &LocalRepo, pending: &PendingPublish, result: SdResult<PushResult>) -> SdResult<PublishResult> {
@@ -100,8 +141,9 @@ fn finish(repo: &LocalRepo, pending: &PendingPublish, result: SdResult<PushResul
             clear_pending(repo)?;
             Ok(PublishResult { push, drafts_folded: pending.drafts_folded, branch_updated })
         }
-        // Drive refused before writing anything: retrying the same commit can never succeed.
-        Err(e @ (SdError::DivergedRemote | SdError::WebDriftExists)) => {
+        // Drive refused before anything of ours was written, so the drafts are still the truth:
+        // drop the pending record rather than leave the user stuck retrying it.
+        Err(e @ (SdError::DivergedRemote | SdError::WebDriftExists | SdError::InterruptedPush { .. })) => {
             clear_pending(repo)?;
             Err(e)
         }
@@ -302,5 +344,61 @@ mod tests {
         assert!(read_pending(&env.repo).unwrap().is_some(), "transient failure keeps pending");
         assert!(finish(&env.repo, &pending, Err(SdError::WebDriftExists)).is_err());
         assert!(read_pending(&env.repo).unwrap().is_none(), "rejection clears pending");
+    }
+
+    #[tokio::test]
+    async fn publish_after_fast_forward_merge_moves_remote_branch() {
+        let env = env().await;
+        draft(&env.repo, "a.txt", "0", "base");
+        publish(&env.repo, &env.alice, "Base", None).await.unwrap();
+        env.repo.checkout("feat", true).unwrap();
+        draft(&env.repo, "f.txt", "1", "f1");
+        let f = publish(&env.repo, &env.alice, "Feat", None).await.unwrap().push.commit;
+        env.repo.checkout("main", false).unwrap();
+        merge_commit(&env.repo, &f, false, None).unwrap(); // fast-forward onto published f
+        let r = publish(&env.repo, &env.alice, "ignored", None).await.unwrap();
+        assert_eq!(r.push.commit, f);
+        assert_eq!(r.drafts_folded, 0);
+        assert_eq!(remote_head(&env, "main").await, f);
+        assert!(!child_id(&env.alice, &env.folder, "f.txt").await.is_empty());
+        let e = publish(&env.repo, &env.alice, "again", None).await.unwrap_err().to_string();
+        assert!(e.contains("nothing to publish"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn interrupted_push_error_clears_pending() {
+        let env = env().await;
+        draft(&env.repo, "a.txt", "0", "base");
+        let h = head(&env.repo);
+        let pending = PendingPublish { branch: "main".into(), draft_head: h.clone(), commit: h, drafts_folded: 1 };
+        write_pending(&env.repo, &pending).unwrap();
+        let interrupted = Err(SdError::InterruptedPush { owner: "bob".into(), target_commit: "x".into(), expires_at: "later".into() });
+        assert!(finish(&env.repo, &pending, interrupted).is_err());
+        assert!(read_pending(&env.repo).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn resume_succeeds_when_commit_already_landed_and_remote_moved_on() {
+        let env = env().await;
+        draft(&env.repo, "a.txt", "0", "base");
+        push(&env.repo, &env.alice, false).await.unwrap();
+        let d1 = draft(&env.repo, "a.txt", "1", "d1");
+        let (commit, n) = env.repo.build_publish_commit("P", None).unwrap();
+        let pending = PendingPublish { branch: "main".into(), draft_head: d1.clone(), commit: commit.clone(), drafts_folded: n };
+        write_pending(&env.repo, &pending).unwrap();
+        // The push landed, but the local finish never ran (simulated crash).
+        crate::sync::push::push_commit(&env.repo, &env.alice, "main", &commit).await.unwrap();
+        env.repo.write_ref("refs/heads/main", &d1).unwrap();
+        // Someone else publishes on top before we resume.
+        let bob_drive = env.alice.clone_as(user("bob"), DriveRole::Editor);
+        let (bob, _bt) = new_local(&env.folder);
+        pull(&bob, &bob_drive, false).await.unwrap();
+        draft(&bob, "b.txt", "b", "b1");
+        publish(&bob, &bob_drive, "B", None).await.unwrap();
+
+        let r = publish_resume(&env.repo, &env.alice).await.unwrap();
+        assert!(r.branch_updated);
+        assert_eq!(head(&env.repo), commit);
+        assert!(read_pending(&env.repo).unwrap().is_none());
     }
 }

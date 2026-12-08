@@ -236,8 +236,10 @@ pub async fn run_doctor(repo: &LocalRepo, client: Option<&dyn DriveClient>, reco
         }
         if let Some(p) = crate::sync::publish::read_pending(repo)? {
             if recover {
-                crate::sync::publish::publish_resume(repo, client).await?;
-                notes.push(format!("recovered interrupted publish of {} on '{}'", p.commit, p.branch));
+                match crate::sync::publish::publish_resume(repo, client).await {
+                    Ok(_) => notes.push(format!("recovered interrupted publish of {} on '{}'", p.commit, p.branch)),
+                    Err(e) => issues.push(format!("could not resume interrupted publish of {} on '{}': {e}", p.commit, p.branch)),
+                }
             } else {
                 issues.push(format!("interrupted publish of {} on '{}'; run `sd publish --resume`", p.commit, p.branch));
             }
@@ -390,5 +392,18 @@ mod tests {
         let report = run_doctor(&env.repo, Some(&env.alice), true).await.unwrap();
         assert!(report.notes.iter().any(|n| n.contains("recovered interrupted publish")), "{report:?}");
         assert!(crate::sync::publish::read_pending(&env.repo).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn doctor_recover_reports_failed_publish_resume_instead_of_aborting() {
+        let env = env().await;
+        commit_files(&env, &[("a.txt", "0")], "base");
+        let h = env.repo.resolve_head_commit().unwrap().unwrap();
+        let bogus = crate::core::object::ObjectId::parse(&"0".repeat(64)).unwrap();
+        let pending = crate::sync::publish::PendingPublish { branch: "main".into(), draft_head: h, commit: bogus, drafts_folded: 1 };
+        std::fs::write(env.repo.sd_dir().join("PUBLISH_PENDING"), serde_json::to_vec(&pending).unwrap()).unwrap();
+        let report = run_doctor(&env.repo, Some(&env.alice), true).await.unwrap();
+        assert!(!report.ok);
+        assert!(report.issues.iter().any(|i| i.contains("publish")), "{report:?}");
     }
 }
