@@ -395,86 +395,35 @@ fn ensure_worktree_clean_for_plan(
 
     let mut dirty = BTreeSet::new();
     for action in actions {
-        match action {
-            PathAction::KeepLocal(_) | PathAction::KeepDeleted => {}
-            PathAction::DeleteLocal(p) => {
-                if repo.is_path_dirty_for_transition(
-                    p,
-                    local_map.get(p.as_str()).copied(),
-                    index.entries.get(p),
-                    false,
-                    &deleted_paths,
-                )? {
-                    dirty.insert(p.clone());
-                }
+        let targets: [Option<(&str, bool)>; 2] = match action {
+            PathAction::KeepLocal(_) | PathAction::KeepDeleted => [None, None],
+            PathAction::DeleteLocal(p)
+            | PathAction::ConflictModifyDeleteKeepLocal { path: p, .. } => {
+                [Some((p.as_str(), false)), None]
             }
-            PathAction::WriteExisting(e) => {
-                if repo.is_path_dirty_for_transition(
-                    &e.path,
-                    local_map.get(e.path.as_str()).copied(),
-                    index.entries.get(&e.path),
-                    true,
-                    &deleted_paths,
-                )? {
-                    dirty.insert(e.path.clone());
-                }
-            }
-            PathAction::WriteMergedText { path, .. }
-            | PathAction::ConflictText { path, .. }
-            | PathAction::ConflictModifyDeleteKeepLocal { path, .. } => {
-                if repo.is_path_dirty_for_transition(
-                    path,
-                    local_map.get(path.as_str()).copied(),
-                    index.entries.get(path),
-                    true,
-                    &deleted_paths,
-                )? {
-                    dirty.insert(path.clone());
-                }
+            PathAction::WriteExisting(e) => [Some((e.path.as_str(), true)), None],
+            PathAction::WriteMergedText { path, .. } | PathAction::ConflictText { path, .. } => {
+                [Some((path.as_str(), true)), None]
             }
             PathAction::ConflictBinary {
                 path, sidecar_path, ..
-            } => {
-                if repo.is_path_dirty_for_transition(
-                    path,
-                    local_map.get(path.as_str()).copied(),
-                    index.entries.get(path),
-                    true,
-                    &deleted_paths,
-                )? {
-                    dirty.insert(path.clone());
-                }
-                if repo.is_path_dirty_for_transition(
-                    sidecar_path,
-                    None,
-                    index.entries.get(sidecar_path),
-                    true,
-                    &deleted_paths,
-                )? {
-                    dirty.insert(sidecar_path.clone());
-                }
             }
-            PathAction::ConflictModifyDeleteRemoteSidecar {
+            | PathAction::ConflictModifyDeleteRemoteSidecar {
                 path, sidecar_path, ..
-            } => {
-                if repo.is_path_dirty_for_transition(
-                    path,
-                    None,
-                    index.entries.get(path),
-                    true,
-                    &deleted_paths,
-                )? {
-                    dirty.insert(path.clone());
-                }
-                if repo.is_path_dirty_for_transition(
-                    sidecar_path,
-                    None,
-                    index.entries.get(sidecar_path),
-                    true,
-                    &deleted_paths,
-                )? {
-                    dirty.insert(sidecar_path.clone());
-                }
+            } => [
+                Some((path.as_str(), false)),
+                Some((sidecar_path.as_str(), true)),
+            ],
+        };
+        for (p, will_write) in targets.into_iter().flatten() {
+            if repo.is_path_dirty_for_transition(
+                p,
+                local_map.get(p).copied(),
+                index.entries.get(p),
+                will_write,
+                &deleted_paths,
+            )? {
+                dirty.insert(p.to_string());
             }
         }
     }
@@ -1165,5 +1114,160 @@ mod tests {
         );
         assert!(conflict);
         assert!(merged.contains("<<<<<<< LOCAL\n<<<<<<< ours\n=======\nremote\n>>>>>>> REMOTE\n"));
+    }
+
+    #[test]
+    fn stage_paths_dot_and_dir_clear_locally_deleted_modify_delete_conflicts() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = LocalRepo::init(root, "main").unwrap();
+
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub").join("keep.txt"), "stay\n").unwrap();
+        fs::write(root.join("sub").join("del_in_dir.txt"), "v1\n").unwrap();
+        fs::write(root.join("del_root.txt"), "v1\n").unwrap();
+        repo.stage_paths(&[Path::new(".")]).unwrap();
+        repo.commit("base", None).unwrap();
+
+        repo.checkout("remote", true).unwrap();
+        fs::write(root.join("sub").join("del_in_dir.txt"), "remote-edit\n").unwrap();
+        fs::write(root.join("del_root.txt"), "remote-edit\n").unwrap();
+        repo.stage_paths(&[Path::new(".")]).unwrap();
+        let c_remote = repo.commit("remote", None).unwrap();
+
+        repo.checkout("main", false).unwrap();
+        repo.remove_paths(
+            &[Path::new("sub/del_in_dir.txt"), Path::new("del_root.txt")],
+            false,
+        )
+        .unwrap();
+        let c_local = repo.commit("local deletes", None).unwrap();
+
+        let outcome = merge_commit(&repo, &c_remote, false, None).unwrap();
+        assert!(matches!(outcome, MergeOutcome::Conflicted(ref c) if c.len() == 2));
+
+        // Remove sidecar in `sub/` and stage directory `sub` -> clears ONLY `sub/del_in_dir.txt`
+        fs::remove_file(root.join("sub").join("del_in_dir.txt.remote-conflict")).unwrap();
+        repo.stage_paths(&[Path::new("sub")]).unwrap();
+        assert_eq!(repo.status().unwrap().conflicts, vec!["del_root.txt"]);
+
+        // Remove root sidecar and stage `.` -> clears remaining `del_root.txt`
+        fs::remove_file(root.join("del_root.txt.remote-conflict")).unwrap();
+        repo.stage_paths(&[Path::new(".")]).unwrap();
+        assert!(repo.status().unwrap().conflicts.is_empty());
+
+        let merged = repo.commit("resolved via dir and dot", None).unwrap();
+        assert_eq!(
+            repo.store().read_commit(&merged).unwrap().parents,
+            vec![c_local, c_remote]
+        );
+    }
+
+    #[test]
+    fn no_false_dirty_worktree_for_untracked_at_deleted_path_or_deleted_sidecar() {
+        // Case A: untracked file at locally-deleted ModifyDelete path + remote deletes old sidecar
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = LocalRepo::init(root, "main").unwrap();
+
+        fs::write(root.join("gone.txt"), "base\n").unwrap();
+        fs::write(root.join("gone.txt.remote-conflict"), "old-sidecar\n").unwrap();
+        fs::write(root.join("bin.dat"), b"\x00\x01").unwrap();
+        fs::write(root.join("bin.dat.remote-conflict"), b"\x00\x02").unwrap();
+        repo.stage_paths(&[Path::new(".")]).unwrap();
+        repo.commit("base", None).unwrap();
+
+        // Remote modifies gone.txt, modifies bin.dat, and deletes both old *.remote-conflict tracked files
+        repo.checkout("remote", true).unwrap();
+        fs::write(root.join("gone.txt"), "remote-edit\n").unwrap();
+        fs::write(root.join("bin.dat"), b"\x00\x09").unwrap();
+        repo.remove_paths(
+            &[
+                Path::new("gone.txt.remote-conflict"),
+                Path::new("bin.dat.remote-conflict"),
+            ],
+            false,
+        )
+        .unwrap();
+        repo.stage_paths(&[Path::new("gone.txt"), Path::new("bin.dat")])
+            .unwrap();
+        let c_remote = repo.commit("remote", None).unwrap();
+
+        // Local deletes gone.txt and modifies bin.dat (keeping both old *.remote-conflict tracked)
+        repo.checkout("main", false).unwrap();
+        repo.remove_paths(&[Path::new("gone.txt")], false).unwrap();
+        fs::write(root.join("bin.dat"), b"\x00\x05").unwrap();
+        repo.stage_paths(&[Path::new("bin.dat")]).unwrap();
+        repo.commit("local", None).unwrap();
+
+        // User has an untracked file at gone.txt (merge won't write gone.txt, only sidecar)
+        fs::write(root.join("gone.txt"), "untracked-new\n").unwrap();
+
+        let outcome = merge_commit(&repo, &c_remote, false, None).unwrap();
+        let conflicts = match outcome {
+            MergeOutcome::Conflicted(c) => c,
+            other => panic!("expected Conflicted, got {other:?}"),
+        };
+        assert_eq!(conflicts.len(), 2);
+        // Untracked file at gone.txt preserved, and both sidecars written cleanly
+        assert_eq!(
+            fs::read_to_string(root.join("gone.txt")).unwrap(),
+            "untracked-new\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("gone.txt.remote-conflict")).unwrap(),
+            "remote-edit\n"
+        );
+        assert_eq!(
+            fs::read(root.join("bin.dat.remote-conflict")).unwrap(),
+            b"\x00\x09"
+        );
+    }
+
+    #[test]
+    fn replacing_clean_tracked_subtree_with_file_and_vice_versa_succeeds() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = LocalRepo::init(root, "main").unwrap();
+
+        fs::create_dir_all(root.join("a").join("nested")).unwrap();
+        fs::write(root.join("a").join("nested").join("b.txt"), "dir-content\n").unwrap();
+        fs::write(root.join("other.txt"), "base\n").unwrap();
+        repo.stage_paths(&[Path::new(".")]).unwrap();
+        repo.commit("base has dir a/nested/b.txt", None).unwrap();
+
+        // Branch feat replaces subtree a/nested/b.txt with file `a`
+        repo.checkout("feat", true).unwrap();
+        repo.remove_paths(&[Path::new("a/nested/b.txt")], false).unwrap();
+        fs::write(root.join("a"), "file-a\n").unwrap();
+        repo.stage_paths(&[Path::new("a")]).unwrap();
+        let c_feat = repo.commit("replace dir a with file a", None).unwrap();
+
+        // Branch main makes unrelated edit to other.txt -> 3-way merge replaces cleanly tracked a/nested/b.txt with file a
+        repo.checkout("main", false).unwrap();
+        fs::write(root.join("other.txt"), "main-edit\n").unwrap();
+        repo.stage_paths(&[Path::new("other.txt")]).unwrap();
+        let c_main = repo.commit("main edit", None).unwrap();
+
+        // First verify untracked file inside a/ still aborts with DirtyWorktree
+        fs::write(root.join("a").join("untracked.txt"), "keep-me\n").unwrap();
+        let err = merge_commit(&repo, &c_feat, false, None).unwrap_err();
+        assert!(matches!(err, SdError::DirtyWorktree { ref paths } if paths == &vec!["a".to_string()]));
+        fs::remove_file(root.join("a").join("untracked.txt")).unwrap();
+
+        // Now clean subtree `a/` is replaced cleanly by file `a`
+        let res = merge_commit(&repo, &c_feat, false, None).unwrap();
+        assert!(matches!(res, MergeOutcome::Clean(_)));
+        assert!(root.join("a").is_file());
+        assert_eq!(fs::read_to_string(root.join("a")).unwrap(), "file-a\n");
+        assert_eq!(fs::read_to_string(root.join("other.txt")).unwrap(), "main-edit\n");
+
+        // Checkout back to c_main replaces file `a` cleanly with `a/nested/b.txt`
+        repo.checkout(c_main.as_str(), false).unwrap();
+        assert!(root.join("a").is_dir());
+        assert_eq!(
+            fs::read_to_string(root.join("a").join("nested").join("b.txt")).unwrap(),
+            "dir-content\n"
+        );
     }
 }

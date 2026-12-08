@@ -359,6 +359,14 @@ impl LocalRepo {
                 None => {
                     let disk_files = self.scan_worktree_files(&ignore)?;
                     self.sync_scanned_entries(&disk_files, None, &mut index, &mut resolved_paths)?;
+                    self.resolve_conflicts_in_scope(
+                        &disk_files,
+                        None,
+                        None,
+                        &conflict_paths,
+                        &mut index,
+                        &mut resolved_paths,
+                    )?;
                 }
                 Some(rel) => {
                     let abs = rel_to_os_path(&self.root, &rel);
@@ -376,6 +384,14 @@ impl LocalRepo {
                         self.sync_scanned_entries(
                             &scanned,
                             Some(&prefix),
+                            &mut index,
+                            &mut resolved_paths,
+                        )?;
+                        self.resolve_conflicts_in_scope(
+                            &scanned,
+                            Some(&prefix),
+                            Some(&rel),
+                            &conflict_paths,
                             &mut index,
                             &mut resolved_paths,
                         )?;
@@ -957,6 +973,31 @@ impl LocalRepo {
         Ok(())
     }
 
+    fn resolve_conflicts_in_scope(
+        &self,
+        scanned: &BTreeSet<String>,
+        dir_prefix: Option<&str>,
+        exact_rel: Option<&str>,
+        conflict_paths: &HashSet<String>,
+        index: &mut Index,
+        resolved_paths: &mut HashSet<String>,
+    ) -> SdResult<()> {
+        for c in conflict_paths {
+            let in_scope = match dir_prefix {
+                None => true,
+                Some(prefix) => c.starts_with(prefix) || exact_rel == Some(c.as_str()),
+            };
+            if !in_scope {
+                continue;
+            }
+            if !scanned.contains(c) && rel_to_os_path(&self.root, c).is_file() {
+                self.stage_single_file(c, index)?;
+            }
+            resolved_paths.insert(c.clone());
+        }
+        Ok(())
+    }
+
     fn stage_single_file(&self, rel: &str, index: &mut Index) -> SdResult<()> {
         validate_platform_path(rel)?;
         let disk_path = rel_to_os_path(&self.root, rel);
@@ -1053,7 +1094,7 @@ impl LocalRepo {
             }
             None => {
                 will_write_to_disk
-                    && (disk_path.exists()
+                    && (has_blocking_disk_entry(&self.root, path, deleted_paths)?
                         || has_blocking_file_ancestor(&self.root, path, deleted_paths))
             }
         };
@@ -1278,6 +1319,53 @@ fn is_implicit_sd_or_git(rel_posix: &str) -> bool {
         || rel_posix.starts_with(".sd/")
         || rel_posix == ".git"
         || rel_posix.starts_with(".git/")
+}
+
+fn has_blocking_disk_entry(
+    root: &Path,
+    rel_posix: &str,
+    deleted_paths: &HashSet<&str>,
+) -> SdResult<bool> {
+    let disk_path = rel_to_os_path(root, rel_posix);
+    match fs::symlink_metadata(&disk_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+        Ok(meta) => {
+            if meta.is_dir() {
+                dir_has_non_deleted_entries(&disk_path, rel_posix, deleted_paths)
+            } else {
+                Ok(true)
+            }
+        }
+    }
+}
+
+fn dir_has_non_deleted_entries(
+    dir: &Path,
+    rel_prefix: &str,
+    deleted_paths: &HashSet<&str>,
+) -> SdResult<bool> {
+    let dir_prefix = format!("{rel_prefix}/");
+    if !deleted_paths.iter().any(|d| d.starts_with(&dir_prefix)) {
+        return Ok(true);
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            return Ok(true);
+        };
+        let child_rel = format!("{dir_prefix}{name}");
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            if dir_has_non_deleted_entries(&entry.path(), &child_rel, deleted_paths)? {
+                return Ok(true);
+            }
+        } else if !deleted_paths.contains(child_rel.as_str()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn has_blocking_file_ancestor(root: &Path, rel_posix: &str, deleted_paths: &HashSet<&str>) -> bool {
