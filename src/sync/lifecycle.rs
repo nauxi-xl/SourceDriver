@@ -61,12 +61,14 @@ pub fn parse_drive_target(input: &str) -> DriveTarget {
 
 /// Lists folders in My Drive and Shared with me that contain `.sd/repo.json`.
 pub async fn list_remote_repos(client: &dyn DriveClient) -> SdResult<Vec<RemoteRepoSummary>> {
+    // Real Drive lists the My Drive root by its own id in `parents`, never the "root" alias.
+    let root_id = client.get_file_meta("root").await?.id;
     let mut repos = Vec::new();
     for f in client.list_root_and_shared_folders().await? {
         let Ok(sd) = remote::find_sd_folder(client, &f.id).await else { continue };
         let Ok(meta) = remote::read_repo_meta(client, &sd.id).await else { continue };
         repos.push(RemoteRepoSummary {
-            shared: !f.parents.iter().any(|p| p == "root"),
+            shared: !f.parents.iter().any(|p| p == "root" || *p == root_id),
             name: f.name,
             folder_id: f.id,
             repo_id: meta.repo_id,
