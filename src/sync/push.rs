@@ -7,7 +7,7 @@ use crate::core::merge::is_binary;
 use crate::core::object::{ObjectId, Tree};
 use crate::core::repo::{DriveEntryState, DriveState, HeadState, LocalRepo};
 use crate::drive::client::DriveClient;
-use crate::drive::types::GdocMode;
+use crate::drive::types::{GdocMode, RepoMeta};
 use crate::error::{SdError, SdResult};
 use crate::sync::fetch_pull::repo_folder_id;
 use crate::sync::gdoc::parse_pointer_bytes;
@@ -56,36 +56,55 @@ async fn run_op(client: &dyn DriveClient, op: Op) -> SdResult<()> {
 
 /// Pushes the current branch. `resume` finishes an interrupted `main` push recorded in `lock.json`.
 pub async fn push(repo: &LocalRepo, client: &dyn DriveClient, resume: bool) -> SdResult<PushResult> {
+    if !resume {
+        let HeadState::Branch(branch) = repo.head()? else {
+            return Err(SdError::Other("cannot push a detached HEAD".into()));
+        };
+        let commit = repo
+            .resolve_head_commit()?
+            .ok_or_else(|| SdError::Other("nothing to push: branch has no commits".into()))?;
+        return push_commit(repo, client, &branch, &commit).await;
+    }
     let folder = repo_folder_id(repo)?;
     let sd = remote::find_sd_folder(client, &folder).await?;
     let meta = remote::read_repo_meta(client, &sd.id).await?;
     let now = Utc::now();
-
-    let (branch, commit) = if resume {
-        let me = client.current_user().await?.email;
-        let target = match inspect_lock(client, &sd.id, now).await? {
-            Some((_, l, expired)) if !(!expired && l.owner != me) => l.in_progress_target_commit,
-            _ => None,
-        };
-        let target = target.ok_or_else(|| SdError::Other("no interrupted push to resume".into()))?;
-        force_unlock(client, &sd.id).await?;
-        (meta.default_branch.clone(), target)
-    } else {
-        let HeadState::Branch(b) = repo.head()? else {
-            return Err(SdError::Other("cannot push a detached HEAD".into()));
-        };
-        let c = repo
-            .resolve_head_commit()?
-            .ok_or_else(|| SdError::Other("nothing to push: branch has no commits".into()))?;
-        (b, c)
+    let me = client.current_user().await?.email;
+    let target = match inspect_lock(client, &sd.id, now).await? {
+        Some((_, l, expired)) if !(!expired && l.owner != me) => l.in_progress_target_commit,
+        _ => None,
     };
-    if !repo.store().has_object(&commit) {
+    let target = target.ok_or_else(|| SdError::Other("no interrupted push to resume".into()))?;
+    force_unlock(client, &sd.id).await?;
+    push_with_lock(repo, client, &folder, &sd.id, &meta, &meta.default_branch.clone(), &target, true).await
+}
+
+/// Pushes `commit` to remote `branch` (no resume): takes the lock, uploads the pack, updates refs.
+pub async fn push_commit(repo: &LocalRepo, client: &dyn DriveClient, branch: &str, commit: &ObjectId) -> SdResult<PushResult> {
+    let folder = repo_folder_id(repo)?;
+    let sd = remote::find_sd_folder(client, &folder).await?;
+    let meta = remote::read_repo_meta(client, &sd.id).await?;
+    push_with_lock(repo, client, &folder, &sd.id, &meta, branch, commit, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn push_with_lock(
+    repo: &LocalRepo,
+    client: &dyn DriveClient,
+    folder: &str,
+    sd: &str,
+    meta: &RepoMeta,
+    branch: &str,
+    commit: &ObjectId,
+    resume: bool,
+) -> SdResult<PushResult> {
+    if !repo.store().has_object(commit) {
         return Err(SdError::Other(format!("commit {commit} to push is not in the local store")));
     }
-
-    let mut guard = LockGuard::acquire(client, &sd.id, "push", now).await?;
+    let now = Utc::now();
+    let mut guard = LockGuard::acquire(client, sd, "push", now).await?;
     let mut marker = false;
-    let result = push_locked(repo, client, &folder, &sd.id, &meta.default_branch, meta.gdoc_mode, &branch, &commit, resume, &mut guard, &mut marker).await;
+    let result = push_locked(repo, client, folder, sd, &meta.default_branch, meta.gdoc_mode, branch, commit, resume, &mut guard, &mut marker).await;
     match result {
         Ok(r) => {
             guard.release(client).await?;
@@ -144,7 +163,13 @@ async fn push_locked(
     let mut pack_id = None;
     let index = remote::read_pack_index(client, sd).await?;
     if !index.packs.iter().any(|p| p.commits.contains(commit)) {
-        let stop: HashSet<ObjectId> = remote_head_local.cloned().into_iter().collect();
+        // Everything reachable from a remote-tracking head is already on Drive.
+        let mut stop: HashSet<ObjectId> = remote_head_local.cloned().into_iter().collect();
+        for (_, oid) in repo.remote_tracking_heads()? {
+            if repo.store().has_object(&oid) {
+                stop.insert(oid);
+            }
+        }
         let oids = repo.store().collect_reachable(std::slice::from_ref(commit), &stop)?;
         let bytes = repo.store().pack_objects(&oids)?;
         pack_id = Some(remote::upload_pack(client, sd, &bytes, vec![commit.clone()], now).await?);
@@ -353,6 +378,29 @@ mod tests {
         env.repo.commit("rm doc pointer", None).unwrap();
         assert_eq!(push(&env.repo, &env.alice, false).await.unwrap().live_files_trashed, 1);
         assert!(env.alice.get_file_meta(&doc.id).await.unwrap().trashed);
+    }
+
+    #[tokio::test]
+    async fn pack_stops_at_every_remote_tracking_head() {
+        let env = env().await;
+        commit_files(&env, &[("a.txt", "1")], "a");
+        push(&env.repo, &env.alice, false).await.unwrap();
+        env.repo.checkout("side", true).unwrap();
+        commit_files(&env, &[("s.txt", "1")], "s1");
+        let s1 = env.repo.resolve_head_commit().unwrap().unwrap();
+        commit_files(&env, &[("s.txt", "2")], "s2");
+        let s2 = env.repo.resolve_head_commit().unwrap().unwrap();
+        push(&env.repo, &env.alice, false).await.unwrap();
+        env.repo.checkout("main", false).unwrap();
+        crate::core::merge::merge_commit(&env.repo, &s2, false, None).unwrap();
+        commit_files(&env, &[("m.txt", "1")], "m");
+        let head = env.repo.resolve_head_commit().unwrap().unwrap();
+
+        let r = push_commit(&env.repo, &env.alice, "main", &head).await.unwrap();
+        let sd = remote::find_sd_folder(&env.alice, &env.folder).await.unwrap();
+        let oids = pack_oids(&env.alice, &sd.id, r.pack_id.as_deref().unwrap()).await;
+        assert!(oids.contains(&head));
+        assert!(!oids.contains(&s1) && !oids.contains(&s2), "side history already on Drive");
     }
 
     #[tokio::test]

@@ -58,3 +58,14 @@ pub async fn expire_lock(env: &Env) {
     lock.expires_at = remote::ts(Utc::now() - chrono::Duration::seconds(600));
     env.alice.update_file_content(&f.id, &serde_json::to_vec(&lock).unwrap(), "application/json").await.unwrap();
 }
+
+/// Object ids contained in the uploaded pack `pack_id`.
+pub async fn pack_oids(c: &MockDriveClient, sd_folder_id: &str, pack_id: &str) -> Vec<crate::core::object::ObjectId> {
+    let index = remote::read_pack_index(c, sd_folder_id).await.unwrap();
+    let entry = index.packs.iter().find(|p| p.pack_id == pack_id).expect("pack in index");
+    let bytes = c.download_bytes(&entry.file_id).await.unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let store = crate::core::store::ObjectStore::new(scratch.path());
+    store.init_dirs().unwrap();
+    store.unpack_archive(&bytes).unwrap()
+}
