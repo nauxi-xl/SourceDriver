@@ -6,7 +6,7 @@ use crate::core::merge::{merge_commit, MergeConflict, MergeOutcome};
 use crate::core::object::ObjectId;
 use crate::core::repo::{HeadState, LocalRepo};
 use crate::drive::client::DriveClient;
-use crate::drive::types::{DriveRole, RemoteLock, RemoteRefs};
+use crate::drive::types::{DriveRole, RemoteLock, RemoteRefs, RepoMeta};
 use crate::error::{SdError, SdResult};
 use crate::sync::lock::{inspect_lock, LockGuard};
 use crate::sync::remote::{self, ts};
@@ -121,9 +121,11 @@ pub async fn remote_status(repo: &LocalRepo, client: &dyn DriveClient) -> SdResu
     })
 }
 
-/// Downloads new packs, updates `refs/remotes/drive/*`, and reconciles Drive Web edits of the
-/// default branch into a deterministic `C_web` (written back to Drive when the user is an Editor).
-pub async fn fetch(repo: &LocalRepo, client: &dyn DriveClient) -> SdResult<FetchResult> {
+/// Checks for an interrupted push lock, downloads missing packs, and updates `refs/remotes/drive/*`.
+pub(crate) async fn fetch_packs_and_refs(
+    repo: &LocalRepo,
+    client: &dyn DriveClient,
+) -> SdResult<(String, RepoMeta, RemoteRefs, Vec<String>)> {
     let folder = repo_folder_id(repo)?;
     let sd = remote::find_sd_folder(client, &folder).await?;
     let now = Utc::now();
@@ -138,7 +140,7 @@ pub async fn fetch(repo: &LocalRepo, client: &dyn DriveClient) -> SdResult<Fetch
     }
 
     let meta = remote::read_repo_meta(client, &sd.id).await?;
-    let mut refs = remote::read_refs(client, &sd.id).await?;
+    let refs = remote::read_refs(client, &sd.id).await?;
 
     let mut fetched_packs = Vec::new();
     for pack in remote::read_pack_index(client, &sd.id).await?.packs {
@@ -153,6 +155,15 @@ pub async fn fetch(repo: &LocalRepo, client: &dyn DriveClient) -> SdResult<Fetch
             repo.write_ref(&format!("refs/remotes/drive/{name}"), oid)?;
         }
     }
+
+    Ok((sd.id, meta, refs, fetched_packs))
+}
+
+/// Downloads new packs, updates `refs/remotes/drive/*`, and reconciles Drive Web edits of the
+/// default branch into a deterministic `C_web` (written back to Drive when the user is an Editor).
+pub async fn fetch(repo: &LocalRepo, client: &dyn DriveClient) -> SdResult<FetchResult> {
+    let folder = repo_folder_id(repo)?;
+    let (sd_id, meta, mut refs, fetched_packs) = fetch_packs_and_refs(repo, client).await?;
 
     let live = refs.live_tree_commit.clone();
     let base_tree = match &live {
@@ -186,7 +197,7 @@ pub async fn fetch(repo: &LocalRepo, client: &dyn DriveClient) -> SdResult<Fetch
         web_drift = Some(id.clone());
 
         if client.get_role(&folder).await? == DriveRole::Editor {
-            wrote = write_back(repo, client, &sd.id, &meta.default_branch, &report, live.as_ref(), &mut refs).await?;
+            wrote = write_back(repo, client, &sd_id, &meta.default_branch, &report, live.as_ref(), &mut refs).await?;
         }
         if !wrote {
             refs.heads.insert(meta.default_branch.clone(), id.clone());

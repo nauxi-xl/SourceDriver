@@ -7,7 +7,7 @@ use crate::core::object::ObjectId;
 use crate::core::repo::{atomic_write, HeadState, LocalRepo};
 use crate::drive::client::DriveClient;
 use crate::error::{SdError, SdResult};
-use crate::sync::fetch_pull::{fetch, repo_folder_id};
+use crate::sync::fetch_pull::{fetch, fetch_packs_and_refs, repo_folder_id};
 use crate::sync::lock::inspect_lock;
 use crate::sync::push::{push, push_commit, PushResult};
 use crate::sync::remote;
@@ -58,7 +58,7 @@ pub async fn publish(repo: &LocalRepo, client: &dyn DriveClient, title: &str, de
     let HeadState::Branch(branch) = repo.head()? else {
         return Err(SdError::Other("cannot publish a detached HEAD; check out a branch first".into()));
     };
-    fetch(repo, client).await?;
+    fetch_packs_and_refs(repo, client).await?;
     if let (Some(remote), Some(head)) = (repo.read_ref(&format!("refs/remotes/drive/{branch}"))?, repo.resolve_head_commit()?) {
         if repo.store().has_object(&remote) && repo.find_lca(&remote, &head)?.as_ref() != Some(&remote) {
             return Err(SdError::DivergedRemote);
@@ -334,7 +334,9 @@ mod tests {
         let readme = child_id(&env.alice, &env.folder, "README.md").await;
         env.alice.simulate_web_edit(&readme, b"web\n", user("carol")).unwrap();
         draft(&env.repo, "x.txt", "x", "x1");
-        assert!(matches!(publish(&env.repo, &env.alice, "X", None).await, Err(SdError::DivergedRemote)));
+        let before = env.alice.subtree_list_count();
+        assert!(matches!(publish(&env.repo, &env.alice, "X", None).await, Err(SdError::WebDriftExists)));
+        assert_eq!(env.alice.subtree_list_count() - before, 1);
         assert!(read_pending(&env.repo).unwrap().is_none());
 
         let pending = PendingPublish { branch: "main".into(), draft_head: head(&env.repo), commit: head(&env.repo), drafts_folded: 1 };
@@ -344,6 +346,27 @@ mod tests {
         assert!(read_pending(&env.repo).unwrap().is_some(), "transient failure keeps pending");
         assert!(finish(&env.repo, &pending, Err(SdError::WebDriftExists)).is_err());
         assert!(read_pending(&env.repo).unwrap().is_none(), "rejection clears pending");
+    }
+
+    #[tokio::test] // Review Focus #4
+    async fn publish_scans_live_tree_once_on_default_and_zero_on_feature_branch() {
+        let env = env().await;
+        draft(&env.repo, "a.txt", "0", "base");
+        let before_main = env.alice.subtree_list_count();
+        publish(&env.repo, &env.alice, "Base", None).await.unwrap();
+        assert_eq!(env.alice.subtree_list_count() - before_main, 1);
+
+        env.repo.checkout("feat", true).unwrap();
+        draft(&env.repo, "f.txt", "1", "f1");
+        let before_feat = env.alice.subtree_list_count();
+        publish(&env.repo, &env.alice, "Feat", None).await.unwrap();
+        assert_eq!(env.alice.subtree_list_count() - before_feat, 0);
+
+        env.repo.checkout("main", false).unwrap();
+        draft(&env.repo, "a.txt", "2", "m2");
+        let before_main2 = env.alice.subtree_list_count();
+        publish(&env.repo, &env.alice, "Main 2", None).await.unwrap();
+        assert_eq!(env.alice.subtree_list_count() - before_main2, 1);
     }
 
     #[tokio::test]

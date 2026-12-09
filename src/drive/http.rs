@@ -6,7 +6,7 @@ use rand::Rng;
 use reqwest::{Method, RequestBuilder, Response};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::Semaphore;
+use tokio::sync::{OnceCell, Semaphore};
 
 use crate::drive::client::DriveClient;
 use crate::drive::types::{DriveFile, DriveRole, DriveUser, FOLDER_MIME};
@@ -78,6 +78,7 @@ pub struct HttpDriveClient {
     sem: Semaphore,
     backoff_base: Duration,
     chunk_bytes: usize,
+    cached_user: OnceCell<DriveUser>,
 }
 
 fn net_err(e: reqwest::Error) -> SdError {
@@ -115,6 +116,7 @@ impl HttpDriveClient {
             sem: Semaphore::new(MAX_CONCURRENT_REQUESTS),
             backoff_base: Duration::from_millis(500),
             chunk_bytes: DEFAULT_CHUNK_BYTES,
+            cached_user: OnceCell::new(),
         }
     }
 
@@ -259,17 +261,22 @@ impl HttpDriveClient {
 #[async_trait]
 impl DriveClient for HttpDriveClient {
     async fn current_user(&self) -> SdResult<DriveUser> {
-        let url = format!("{}/about", self.api_base);
-        let v: Value = self
-            .send(|| self.http.get(&url).query(&[("fields", "user(displayName,emailAddress)")]))
-            .await?
-            .json()
+        self.cached_user
+            .get_or_try_init(|| async {
+                let url = format!("{}/about", self.api_base);
+                let v: Value = self
+                    .send(|| self.http.get(&url).query(&[("fields", "user(displayName,emailAddress)")]))
+                    .await?
+                    .json()
+                    .await
+                    .map_err(net_err)?;
+                Ok(DriveUser {
+                    display_name: v["user"]["displayName"].as_str().unwrap_or_default().into(),
+                    email: v["user"]["emailAddress"].as_str().unwrap_or_default().into(),
+                })
+            })
             .await
-            .map_err(net_err)?;
-        Ok(DriveUser {
-            display_name: v["user"]["displayName"].as_str().unwrap_or_default().into(),
-            email: v["user"]["emailAddress"].as_str().unwrap_or_default().into(),
-        })
+            .cloned()
     }
 
     async fn get_role(&self, folder_id: &str) -> SdResult<DriveRole> {
@@ -299,14 +306,21 @@ impl DriveClient for HttpDriveClient {
         let mut all = Vec::new();
         let mut level = vec![root_folder_id.to_string()];
         while !level.is_empty() {
-            let listings: Vec<SdResult<Vec<DriveFile>>> = stream::iter(level)
-                .map(|id| async move { self.find_children(&id, None).await })
+            let listings: Vec<SdResult<(String, Vec<DriveFile>)>> = stream::iter(std::mem::take(&mut level))
+                .map(|id| async move {
+                    let children = self.find_children(&id, None).await?;
+                    Ok((id, children))
+                })
                 .buffered(MAX_CONCURRENT_REQUESTS)
                 .collect()
                 .await;
-            level = Vec::new();
             for l in listings {
-                for f in l? {
+                let (parent_id, children) = l?;
+                let at_root = parent_id == root_folder_id;
+                for f in children {
+                    if at_root && f.mime_type == FOLDER_MIME && f.name == ".sd" {
+                        continue;
+                    }
                     if f.mime_type == FOLDER_MIME {
                         level.push(f.id.clone());
                     }
@@ -523,5 +537,89 @@ mod tests {
         assert!(req.target.contains("uploadType=multipart") && req.headers.to_ascii_lowercase().contains("multipart/related"));
         assert!(String::from_utf8_lossy(&req.body).contains("abc"));
         assert!(matches!(c.get_file_meta("x").await, Err(SdError::PermissionDenied(_))));
+    }
+
+    #[tokio::test]
+    async fn current_user_is_cached_across_calls() {
+        let (base, log) = serve(|_| {
+            Arc::new(|req: &Req, _| {
+                let path = req.target.split('?').next().unwrap();
+                match (req.method.as_str(), path) {
+                    ("GET", "/drive/v3/about") => (
+                        200,
+                        vec![],
+                        r#"{"user":{"displayName":"Alice","emailAddress":"alice@example.com"}}"#.into(),
+                    ),
+                    _ => (404, vec![], "{}".into()),
+                }
+            })
+        })
+        .await;
+        let c = HttpDriveClient::with_base_urls(
+            format!("{base}/drive/v3"),
+            format!("{base}/upload/drive/v3"),
+            "t".into(),
+        );
+        let u1 = c.current_user().await.unwrap();
+        let u2 = c.current_user().await.unwrap();
+        assert_eq!(u1, u2);
+        assert_eq!(u1.email, "alice@example.com");
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_subtree_skips_sd_folder() {
+        let (base, log) = serve(|_| {
+            Arc::new(|req: &Req, _| {
+                let path = req.target.split('?').next().unwrap();
+                if req.method == "GET" && path == "/drive/v3/files" {
+                    if req.target.contains("repo_root") {
+                        return (
+                            200,
+                            vec![],
+                            r#"{"files":[
+                                {"id":"sd_dir","name":".sd","mimeType":"application/vnd.google-apps.folder","parents":["repo_root"]},
+                                {"id":"docs_dir","name":"docs","mimeType":"application/vnd.google-apps.folder","parents":["repo_root"]},
+                                {"id":"f_readme","name":"README.md","mimeType":"text/plain","size":"2","parents":["repo_root"]}
+                            ]}"#.into(),
+                        );
+                    }
+                    if req.target.contains("docs_dir") {
+                        return (
+                            200,
+                            vec![],
+                            r#"{"files":[
+                                {"id":"f_guide","name":"guide.md","mimeType":"text/plain","size":"5","parents":["docs_dir"]}
+                            ]}"#.into(),
+                        );
+                    }
+                    if req.target.contains("sd_dir") {
+                        return (
+                            200,
+                            vec![],
+                            r#"{"files":[
+                                {"id":"f_repo_json","name":"repo.json","mimeType":"application/json","size":"10","parents":["sd_dir"]}
+                            ]}"#.into(),
+                        );
+                    }
+                }
+                (404, vec![], "{}".into())
+            })
+        })
+        .await;
+        let c = HttpDriveClient::with_base_urls(
+            format!("{base}/drive/v3"),
+            format!("{base}/upload/drive/v3"),
+            "t".into(),
+        );
+        let items = c.list_subtree("repo_root").await.unwrap();
+        let names: Vec<&str> = items.iter().map(|f| f.name.as_str()).collect();
+        assert!(!names.contains(&".sd"), "got {names:?}");
+        assert!(!names.contains(&"repo.json"), "got {names:?}");
+        assert_eq!(names, vec!["README.md", "docs", "guide.md"]);
+        assert!(
+            !log.lock().unwrap().iter().any(|r| r.target.contains("sd_dir")),
+            "must never query .sd folder children"
+        );
     }
 }

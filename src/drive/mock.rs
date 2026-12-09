@@ -26,6 +26,7 @@ struct MockState {
     last_ts_ms: i64,
     write_count: usize,
     fail_after_n_writes: Option<usize>,
+    subtree_list_count: usize,
 }
 
 /// In-memory multi-user mock implementation of `DriveClient` for sync and CLI tests.
@@ -192,6 +193,11 @@ impl MockDriveClient {
         self.lock_state().write_count
     }
 
+    /// Returns the number of `list_subtree` calls recorded so far.
+    pub fn subtree_list_count(&self) -> usize {
+        self.lock_state().subtree_list_count
+    }
+
     fn lock_state(&self) -> MutexGuard<'_, MockState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -288,7 +294,9 @@ impl DriveClient for MockDriveClient {
     }
 
     async fn list_subtree(&self, root_folder_id: &str) -> SdResult<Vec<DriveFile>> {
-        let state = self.lock_state();
+        let mut state = self.lock_state();
+        state.subtree_list_count += 1;
+        let state = &*state;
         if root_folder_id != "root" {
             let root = state
                 .files
@@ -305,6 +313,7 @@ impl DriveClient for MockDriveClient {
         let mut seen_items = HashSet::new();
 
         while let Some(folder_id) = queue.pop_front() {
+            let at_root = folder_id == root_folder_id;
             let mut level: Vec<DriveFile> = state
                 .files
                 .values()
@@ -315,6 +324,9 @@ impl DriveClient for MockDriveClient {
             level.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
 
             for item in level {
+                if at_root && item.mime_type == FOLDER_MIME && item.name == ".sd" {
+                    continue;
+                }
                 if seen_items.insert(item.id.clone()) {
                     if item.mime_type == FOLDER_MIME && visited_folders.insert(item.id.clone()) {
                         queue.push_back(item.id.clone());
@@ -797,5 +809,19 @@ mod tests {
         let subtree = alice.list_subtree(&shared_parent.id).await.unwrap();
         assert_eq!(subtree.len(), 1);
         assert_eq!(subtree[0].id, sub.id);
+    }
+
+    #[tokio::test]
+    async fn mock_list_subtree_skips_sd_folder() {
+        let alice = MockDriveClient::new(alice_user());
+        let repo = alice.create_folder("root", "repo").await.unwrap();
+        let sd = alice.create_folder(&repo.id, ".sd").await.unwrap();
+        alice.create_file(&sd.id, "repo.json", "application/json", b"{}").await.unwrap();
+        let docs = alice.create_folder(&repo.id, "docs").await.unwrap();
+        alice.create_file(&docs.id, "a.md", "text/plain", b"hi").await.unwrap();
+
+        let subtree = alice.list_subtree(&repo.id).await.unwrap();
+        let names: Vec<&str> = subtree.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["docs", "a.md"]);
     }
 }

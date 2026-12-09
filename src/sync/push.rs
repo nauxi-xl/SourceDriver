@@ -5,7 +5,7 @@ use futures_util::{stream, StreamExt};
 
 use crate::core::merge::is_binary;
 use crate::core::object::{ObjectId, Tree};
-use crate::core::repo::{DriveEntryState, DriveState, HeadState, LocalRepo};
+use crate::core::repo::{HeadState, LocalRepo};
 use crate::drive::client::DriveClient;
 use crate::drive::types::{GdocMode, RepoMeta};
 use crate::error::{SdError, SdResult};
@@ -13,7 +13,7 @@ use crate::sync::fetch_pull::repo_folder_id;
 use crate::sync::gdoc::parse_pointer_bytes;
 use crate::sync::lock::{force_unlock, inspect_lock, LockGuard};
 use crate::sync::remote::{self, ts};
-use crate::sync::web_drift::{classify_changes, scan_live_tree, tree_map, ScannedEntry};
+use crate::sync::web_drift::{classify_changes, scan_live_tree, tree_map, DriveScanResult, ScannedEntry};
 
 const SYNC_CONCURRENCY: usize = 4;
 const POINTER_SUFFIX: &str = ".gdoc.json";
@@ -146,19 +146,28 @@ async fn push_locked(
         }
     }
 
-    if is_default && !resuming {
-        // Drive edits not yet pulled would be silently overwritten by the live-tree sync.
-        let base = match &refs.live_tree_commit {
-            Some(l) if repo.store().has_object(l) => Some(repo.load_tree_for_commit(Some(l))?),
-            Some(_) => return Err(SdError::DivergedRemote),
-            None => None,
+    let scan = if is_default {
+        let base = if !resuming {
+            match &refs.live_tree_commit {
+                Some(l) if repo.store().has_object(l) => Some(repo.load_tree_for_commit(Some(l))?),
+                Some(_) => return Err(SdError::DivergedRemote),
+                None => None,
+            }
+        } else {
+            None
         };
         let scan = scan_live_tree(client, folder, &repo.ignore_matcher()?, gdoc_mode).await?;
-        let (a, m, d) = classify_changes(&scan.entries, &tree_map(base.as_ref()));
-        if !(a.is_empty() && m.is_empty() && d.is_empty()) {
-            return Err(SdError::WebDriftExists);
+        if !resuming {
+            // Drive edits not yet pulled would be silently overwritten by the live-tree sync.
+            let (a, m, d) = classify_changes(&scan.entries, &tree_map(base.as_ref()));
+            if !(a.is_empty() && m.is_empty() && d.is_empty()) {
+                return Err(SdError::WebDriftExists);
+            }
         }
-    }
+        Some(scan)
+    } else {
+        None
+    };
 
     let mut pack_id = None;
     let index = remote::read_pack_index(client, sd).await?;
@@ -176,11 +185,11 @@ async fn push_locked(
     }
 
     let mut counts = (0, 0, 0, 0);
-    if is_default {
+    if let Some(scan) = &scan {
         guard.set_in_progress_target(client, commit, now).await?;
         *marker = true;
         let tree = repo.load_tree_for_commit(Some(commit))?;
-        counts = sync_live_tree(repo, client, folder, gdoc_mode, &tree).await?;
+        counts = sync_live_tree(repo, client, folder, gdoc_mode, scan, &tree).await?;
     }
 
     refs.heads.insert(branch.to_string(), commit.clone());
@@ -191,9 +200,6 @@ async fn push_locked(
     refs.updated_by = client.current_user().await?.email;
     remote::write_refs(client, sd, &refs).await?;
     repo.write_ref(&format!("refs/remotes/drive/{branch}"), commit)?;
-    if is_default {
-        save_drive_state(repo, client, folder, gdoc_mode, commit).await?;
-    }
 
     Ok(PushResult {
         branch: branch.to_string(),
@@ -214,9 +220,9 @@ async fn sync_live_tree(
     client: &dyn DriveClient,
     folder: &str,
     gdoc_mode: GdocMode,
+    scan: &DriveScanResult,
     target: &Tree,
 ) -> SdResult<(usize, usize, usize, usize)> {
-    let scan = scan_live_tree(client, folder, &repo.ignore_matcher()?, gdoc_mode).await?;
     let pointer_mode = gdoc_mode == GdocMode::Pointer;
     let tmap = tree_map(Some(target));
 
@@ -303,34 +309,6 @@ async fn sync_live_tree(
         .await;
     results.into_iter().collect::<SdResult<()>>()?;
     Ok((created, updated, moved, trashed))
-}
-
-async fn save_drive_state(
-    repo: &LocalRepo,
-    client: &dyn DriveClient,
-    folder: &str,
-    gdoc_mode: GdocMode,
-    commit: &ObjectId,
-) -> SdResult<()> {
-    let scan = scan_live_tree(client, folder, &repo.ignore_matcher()?, gdoc_mode).await?;
-    let entries = scan
-        .entries
-        .into_iter()
-        .map(|(path, e)| {
-            let f = e.drive_file;
-            let state = DriveEntryState {
-                file_id: f.id,
-                parent_id: f.parents.into_iter().next().unwrap_or_default(),
-                md5: e.expected_md5,
-                modified_time: f.modified_time,
-                size: f.size,
-                mime_type: f.mime_type,
-                is_folder: false,
-            };
-            (path, state)
-        })
-        .collect();
-    repo.save_drive_state(&DriveState { last_synced_commit: Some(commit.clone()), entries })
 }
 
 #[cfg(test)]

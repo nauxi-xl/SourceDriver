@@ -27,25 +27,6 @@ pub struct LocalConfig {
     pub author_email: String,
 }
 
-/// Cached metadata of a single Google Drive file/folder entry in `.sd/drive_state.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DriveEntryState {
-    pub file_id: String,
-    pub parent_id: String,
-    pub md5: Option<String>,
-    pub modified_time: String,
-    pub size: u64,
-    pub mime_type: String,
-    pub is_folder: bool,
-}
-
-/// Synced Google Drive tree state persisted in `.sd/drive_state.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct DriveState {
-    pub last_synced_commit: Option<ObjectId>,
-    pub entries: BTreeMap<String, DriveEntryState>,
-}
-
 /// Current `.sd/HEAD` pointer state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeadState {
@@ -103,7 +84,6 @@ impl LocalRepo {
             author_email: default_author_email(),
         };
         repo.save_config(&config)?;
-        repo.save_drive_state(&DriveState::default())?;
         repo.set_head(&HeadState::Branch(default_branch.to_string()))?;
 
         Ok(repo)
@@ -157,22 +137,6 @@ impl LocalRepo {
     pub fn save_config(&self, config: &LocalConfig) -> SdResult<()> {
         let bytes = serde_json::to_vec_pretty(config)?;
         atomic_write(&self.sd_dir.join("config.json"), &bytes)
-    }
-
-    /// Loads `.sd/drive_state.json`.
-    pub fn load_drive_state(&self) -> SdResult<DriveState> {
-        let path = self.sd_dir.join("drive_state.json");
-        if !path.exists() {
-            return Ok(DriveState::default());
-        }
-        let bytes = fs::read(&path)?;
-        Ok(serde_json::from_slice(&bytes)?)
-    }
-
-    /// Atomically saves `.sd/drive_state.json`.
-    pub fn save_drive_state(&self, state: &DriveState) -> SdResult<()> {
-        let bytes = serde_json::to_vec_pretty(state)?;
-        atomic_write(&self.sd_dir.join("drive_state.json"), &bytes)
     }
 
     /// Loads `.sdignore` plus implicit `.sd/` and `.git/` rules from `self.root`.
@@ -1796,6 +1760,18 @@ mod tests {
         );
         assert!(st.conflicts.is_empty());
         assert!(!st.in_merge);
+    }
+
+    #[test]
+    fn init_skips_drive_state_and_stale_drive_state_ignored() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = LocalRepo::init(root, "main").unwrap();
+        assert!(!repo.sd_dir().join("drive_state.json").exists());
+
+        fs::write(repo.sd_dir().join("drive_state.json"), "{broken json").unwrap();
+        let reopened = LocalRepo::open(root).unwrap();
+        assert!(reopened.status().unwrap().changes.is_empty());
     }
 
     #[test] // Review Focus #1

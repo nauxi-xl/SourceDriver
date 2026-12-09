@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use chrono::Utc;
+use futures_util::{stream, StreamExt};
 
 use crate::core::merge::merge_commit;
 use crate::core::repo::LocalRepo;
@@ -63,17 +64,26 @@ pub fn parse_drive_target(input: &str) -> DriveTarget {
 pub async fn list_remote_repos(client: &dyn DriveClient) -> SdResult<Vec<RemoteRepoSummary>> {
     // Real Drive lists the My Drive root by its own id in `parents`, never the "root" alias.
     let root_id = client.get_file_meta("root").await?.id;
-    let mut repos = Vec::new();
-    for f in client.list_root_and_shared_folders().await? {
-        let Ok(sd) = remote::find_sd_folder(client, &f.id).await else { continue };
-        let Ok(meta) = remote::read_repo_meta(client, &sd.id).await else { continue };
-        repos.push(RemoteRepoSummary {
-            shared: !f.parents.iter().any(|p| p == "root" || *p == root_id),
-            name: f.name,
-            folder_id: f.id,
-            repo_id: meta.repo_id,
-        });
-    }
+    let folders = client.list_root_and_shared_folders().await?;
+    let results: Vec<Option<RemoteRepoSummary>> = stream::iter(folders)
+        .map(|f| {
+            let root_id = &root_id;
+            async move {
+                let sd = remote::find_sd_folder(client, &f.id).await.ok()?;
+                let meta = remote::read_repo_meta(client, &sd.id).await.ok()?;
+                Some(RemoteRepoSummary {
+                    shared: !f.parents.iter().any(|p| p == "root" || p == root_id),
+                    name: f.name,
+                    folder_id: f.id,
+                    repo_id: meta.repo_id,
+                })
+            }
+        })
+        .buffer_unordered(5)
+        .collect()
+        .await;
+    let mut repos: Vec<RemoteRepoSummary> = results.into_iter().flatten().collect();
+    repos.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.folder_id.cmp(&b.folder_id)));
     Ok(repos)
 }
 
@@ -226,6 +236,17 @@ pub async fn run_doctor(repo: &LocalRepo, client: Option<&dyn DriveClient>, reco
     let mut issues = Vec::new();
     let mut notes = Vec::new();
     check_local(repo, &mut issues)?;
+    for name in ["index.json", "drive_state.json"] {
+        let path = repo.sd_dir().join(name);
+        if path.is_file() {
+            if recover {
+                std::fs::remove_file(&path)?;
+                notes.push(format!("removed stale .sd/{name}"));
+            } else {
+                notes.push(format!("stale .sd/{name} present; `sd doctor --recover` removes it"));
+            }
+        }
+    }
 
     if let Some(client) = client {
         let folder = repo_folder_id(repo)?;
@@ -404,5 +425,27 @@ mod tests {
         let report = run_doctor(&env.repo, Some(&env.alice), true).await.unwrap();
         assert!(!report.ok);
         assert!(report.issues.iter().any(|i| i.contains("publish")), "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn doctor_notes_and_recovers_stale_local_files() {
+        let (repo, _dir) = bare_local();
+        let index_path = repo.sd_dir().join("index.json");
+        let drive_state_path = repo.sd_dir().join("drive_state.json");
+        std::fs::write(&index_path, "{}").unwrap();
+        std::fs::write(&drive_state_path, "{}").unwrap();
+
+        let report = run_doctor(&repo, None, false).await.unwrap();
+        assert!(report.ok, "{report:?}");
+        assert!(report.issues.is_empty(), "{report:?}");
+        assert!(report.notes.iter().any(|n| n.contains("index.json")), "{report:?}");
+        assert!(report.notes.iter().any(|n| n.contains("drive_state.json")), "{report:?}");
+        assert!(index_path.is_file() && drive_state_path.is_file());
+
+        let report = run_doctor(&repo, None, true).await.unwrap();
+        assert!(report.ok, "{report:?}");
+        assert!(report.notes.iter().any(|n| n.contains("index.json")), "{report:?}");
+        assert!(report.notes.iter().any(|n| n.contains("drive_state.json")), "{report:?}");
+        assert!(!index_path.exists() && !drive_state_path.exists());
     }
 }
