@@ -1,7 +1,8 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::core::merge::{merge_abort, merge_commit, MergeOutcome};
-use crate::core::object::{CommitSource, ObjectId};
+use crate::core::object::{Commit, CommitSource, ObjectId};
 use crate::core::repo::LocalRepo;
 use crate::error::{SdError, SdResult};
 
@@ -63,8 +64,39 @@ pub fn restore(paths: &[PathBuf], all: bool) -> SdResult<()> {
     open()?.restore_paths(&as_refs(paths), all)
 }
 
-pub fn diff() -> SdResult<()> {
-    print!("{}", open()?.diff_head_worktree()?);
+pub fn diff(rev: Option<&str>) -> SdResult<()> {
+    let repo = open()?;
+    let patch = match rev {
+        Some(spec) => {
+            let oid = repo.resolve_revision(spec)?;
+            let tree = repo.load_tree_for_commit(Some(&oid))?;
+            repo.diff_tree_worktree(&tree)?
+        }
+        None => repo.diff_head_worktree()?,
+    };
+    print!("{patch}");
+    Ok(())
+}
+
+pub fn show(rev: Option<&str>) -> SdResult<()> {
+    let repo = open()?;
+    let oid = repo.resolve_revision(rev.unwrap_or("HEAD"))?;
+    let c = repo.store().read_commit(&oid)?;
+    let published = repo.published_commits()?;
+    let tag = commit_tag(&c, &oid, &published);
+    println!("commit {oid}{tag}");
+    if c.parents.len() > 1 {
+        let parents: Vec<&str> = c.parents.iter().map(|p| &p.as_str()[..7]).collect();
+        println!("Merge: {}", parents.join(" "));
+    }
+    println!(
+        "Author: {} <{}>\nDate:   {}\n\n    {}\n",
+        c.author.name,
+        c.author.email,
+        c.timestamp,
+        c.message.replace('\n', "\n    ")
+    );
+    print!("{}", repo.diff_commit_first_parent(&oid)?);
     Ok(())
 }
 
@@ -108,16 +140,20 @@ pub fn drafts() -> SdResult<()> {
     Ok(())
 }
 
+fn commit_tag(commit: &Commit, oid: &ObjectId, published: &HashSet<ObjectId>) -> &'static str {
+    match commit.source {
+        CommitSource::DriveWeb => " [drive-web]",
+        CommitSource::Publish => " [publish]",
+        CommitSource::Cli if !published.contains(oid) => " [draft]",
+        CommitSource::Cli => "",
+    }
+}
+
 pub fn log(oneline: bool, n: Option<usize>) -> SdResult<()> {
     let repo = open()?;
     let published = repo.published_commits()?;
     for (oid, c) in repo.log(n.unwrap_or(usize::MAX))? {
-        let tag = match c.source {
-            CommitSource::DriveWeb => " [drive-web]",
-            CommitSource::Publish => " [publish]",
-            CommitSource::Cli if !published.contains(&oid) => " [draft]",
-            CommitSource::Cli => "",
-        };
+        let tag = commit_tag(&c, &oid, &published);
         if oneline {
             println!("{}{tag} {}", &oid.as_str()[..7], c.message.lines().next().unwrap_or(""));
         } else {

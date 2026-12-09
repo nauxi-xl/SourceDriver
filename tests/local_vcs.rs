@@ -188,3 +188,81 @@ fn cli_restore_and_merge_abort() {
         .code(1)
         .stderr(predicate::str::contains("no merge in progress"));
 }
+
+#[test]
+fn cli_show_and_diff_with_revisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    sd(p, &["init"]).success();
+
+    // 1. Root commit (`a.txt`)
+    std::fs::write(p.join("a.txt"), "one\ntwo\n").unwrap();
+    sd(p, &["commit", "-m", "root"]).success();
+
+    // Branch `feat` from root before advancing `main` so merge creates a 2-parent merge commit
+    sd(p, &["branch", "feat"]).success();
+
+    // 2. Second draft on `main` (`a.txt` edit + `b.txt`)
+    std::fs::write(p.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    std::fs::write(p.join("b.txt"), "beta\n").unwrap();
+    sd(p, &["commit", "-m", "second"]).success();
+
+    // 3. Branch commit + merge into `main`
+    sd(p, &["checkout", "feat"]).success();
+    std::fs::write(p.join("c.txt"), "gamma\n").unwrap();
+    sd(p, &["commit", "-m", "feat c"]).success();
+
+    sd(p, &["checkout", "main"]).success();
+    sd(p, &["merge", "feat"]).success();
+
+    let log_out = sd(p, &["log", "--oneline"]).success().get_output().stdout.clone();
+    let log_str = String::from_utf8(log_out).unwrap();
+    let root_hash = log_str
+        .lines()
+        .find(|line| line.ends_with(" root"))
+        .and_then(|line| line.split_whitespace().next())
+        .unwrap();
+    assert_eq!(root_hash.len(), 7);
+
+    // `sd show` (default HEAD) prints commit, Merge:, Author:, Date:, message, and diff
+    sd(p, &["show"]).success().stdout(
+        predicate::str::contains("commit ")
+            .and(predicate::str::contains("Merge: "))
+            .and(predicate::str::contains("Author: Tester <tester@example.com>"))
+            .and(predicate::str::contains("Date:   "))
+            .and(predicate::str::contains("Merge commit"))
+            .and(predicate::str::contains("+++ b/c.txt"))
+            .and(predicate::str::contains("+gamma")),
+    );
+
+    // `sd show <7-char-root-hash>` prints root commit diff (`+...`)
+    sd(p, &["show", root_hash]).success().stdout(
+        predicate::str::contains("commit ")
+            .and(predicate::str::contains("Merge: ").not())
+            .and(predicate::str::contains("    root"))
+            .and(predicate::str::contains("+++ b/a.txt"))
+            .and(predicate::str::contains("+one")),
+    );
+
+    // Uncommitted edit in working tree
+    std::fs::write(p.join("d.txt"), "delta\n").unwrap();
+
+    // `sd diff <7-char-root-hash>` shows cumulative diff between root commit and current working tree
+    sd(p, &["diff", root_hash]).success().stdout(
+        predicate::str::contains("+three")
+            .and(predicate::str::contains("+++ b/b.txt"))
+            .and(predicate::str::contains("+beta"))
+            .and(predicate::str::contains("+++ b/c.txt"))
+            .and(predicate::str::contains("+gamma"))
+            .and(predicate::str::contains("+++ b/d.txt"))
+            .and(predicate::str::contains("+delta")),
+    );
+
+    // `sd diff` (no args) preserves existing HEAD-vs-worktree behavior
+    sd(p, &["diff"]).success().stdout(
+        predicate::str::contains("+++ b/d.txt")
+            .and(predicate::str::contains("+delta"))
+            .and(predicate::str::contains("+beta").not())
+            .and(predicate::str::contains("+gamma").not()),
+    );
+}

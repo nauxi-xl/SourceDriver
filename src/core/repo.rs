@@ -919,7 +919,7 @@ impl LocalRepo {
         Ok(Some(normalize_rel_path(path)?))
     }
 
-    fn scan_worktree_files(&self, ignore: &IgnoreMatcher) -> SdResult<BTreeSet<String>> {
+    pub(crate) fn scan_worktree_files(&self, ignore: &IgnoreMatcher) -> SdResult<BTreeSet<String>> {
         let mut out = BTreeSet::new();
         scan_dir_files(&self.root, "", Some(ignore), &mut out)?;
         Ok(out)

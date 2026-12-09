@@ -2,13 +2,13 @@
 //! publish commit per `sd publish`. A commit is "published" once it is reachable from any
 //! `refs/remotes/drive/*` ref.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 
 use chrono::{SecondsFormat, Utc};
 
-use crate::core::diff::format_unified_diff;
-use crate::core::object::{Author, Commit, CommitSource, ObjectId};
+use crate::core::diff::{diff_trees, format_unified_diff};
+use crate::core::object::{sha256_id, Author, Commit, CommitSource, ObjectId, Tree, TreeEntry};
 use crate::core::repo::{collect_branch_refs, rel_to_os_path, HeadState, LocalRepo};
 use crate::error::{SdError, SdResult};
 
@@ -130,20 +130,81 @@ impl LocalRepo {
         Ok(self.status()?.changes)
     }
 
-    /// Unified diff of the working tree against `HEAD`.
-    pub fn diff_head_worktree(&self) -> SdResult<String> {
-        let ch = self.worktree_changes()?;
-        let head_tree = self.load_tree_for_commit(self.resolve_head_commit()?.as_ref())?;
-        let mut paths: Vec<&String> = ch.added.iter().chain(&ch.modified).chain(&ch.deleted).collect();
-        paths.sort();
+    /// Unified diff of the working tree against `base_tree`.
+    pub fn diff_tree_worktree(&self, base_tree: &Tree) -> SdResult<String> {
+        let ignore = self.ignore_matcher()?;
+        let mut paths = self.scan_worktree_files(&ignore)?;
+        let mut base_entries: BTreeMap<&str, &TreeEntry> = BTreeMap::new();
+        for entry in &base_tree.entries {
+            base_entries.insert(entry.path.as_str(), entry);
+            paths.insert(entry.path.clone());
+        }
+
         let mut out = String::new();
         for path in paths {
-            let old = match head_tree.entries.iter().find(|e| &e.path == path) {
-                Some(e) => self.store().read_blob(&e.blob)?,
+            let disk = rel_to_os_path(self.root(), &path);
+            let new = if disk.is_file() {
+                fs::read(&disk)?
+            } else {
+                Vec::new()
+            };
+            let old = match base_entries.get(path.as_str()) {
+                Some(entry) => {
+                    if disk.is_file()
+                        && new.len() as u64 == entry.size
+                        && sha256_id(&new) == entry.blob
+                    {
+                        continue;
+                    }
+                    self.store().read_blob(&entry.blob)?
+                }
                 None => Vec::new(),
             };
-            let disk = rel_to_os_path(self.root(), path);
-            let new = if disk.is_file() { fs::read(&disk)? } else { Vec::new() };
+            out.push_str(&format_unified_diff(&path, &old, &new));
+        }
+        Ok(out)
+    }
+
+    /// Unified diff of the working tree against `HEAD`.
+    pub fn diff_head_worktree(&self) -> SdResult<String> {
+        let head_tree = self.load_tree_for_commit(self.resolve_head_commit()?.as_ref())?;
+        self.diff_tree_worktree(&head_tree)
+    }
+
+    /// Unified diff of `oid` against its first parent (or empty tree for a root commit).
+    pub fn diff_commit_first_parent(&self, oid: &ObjectId) -> SdResult<String> {
+        let commit = self.store().read_commit(oid)?;
+        let parent_tree = self.load_tree_for_commit(commit.parents.first())?;
+        let commit_tree = self.store().read_tree(&commit.tree)?;
+        let diff = diff_trees(&parent_tree, &commit_tree);
+
+        let mut changes: BTreeMap<&str, (Option<&ObjectId>, Option<&ObjectId>)> = BTreeMap::new();
+        for entry in &diff.added {
+            changes.insert(entry.path.as_str(), (None, Some(&entry.blob)));
+        }
+        for (old_entry, new_entry) in &diff.modified {
+            changes.insert(
+                new_entry.path.as_str(),
+                (Some(&old_entry.blob), Some(&new_entry.blob)),
+            );
+        }
+        for entry in &diff.deleted {
+            changes.insert(entry.path.as_str(), (Some(&entry.blob), None));
+        }
+
+        let mut out = String::new();
+        for (path, (old_oid, new_oid)) in changes {
+            if old_oid == new_oid {
+                continue;
+            }
+            let old = match old_oid {
+                Some(id) => self.store().read_blob(id)?,
+                None => Vec::new(),
+            };
+            let new = match new_oid {
+                Some(id) => self.store().read_blob(id)?,
+                None => Vec::new(),
+            };
             out.push_str(&format_unified_diff(path, &old, &new));
         }
         Ok(out)
@@ -406,5 +467,36 @@ mod tests {
         assert!(r.build_publish_commit("  ", None).is_err(), "empty title");
         write(&r, "a.txt", "dirty");
         assert!(r.build_publish_commit("T", None).is_err(), "dirty worktree");
+    }
+
+    #[test]
+    fn diff_tree_worktree_and_diff_commit_first_parent_cover_all_change_kinds() {
+        let (r, _t) = repo();
+        write(&r, "a.txt", "one\n");
+        write(&r, "del.txt", "bye\n");
+        let c1 = r.commit_all("root").unwrap();
+
+        let root_diff = r.diff_commit_first_parent(&c1).unwrap();
+        assert!(root_diff.contains("--- a/a.txt\n+++ b/a.txt\n"));
+        assert!(root_diff.contains("--- a/del.txt\n+++ b/del.txt\n"));
+        assert!(root_diff.find("a/a.txt").unwrap() < root_diff.find("a/del.txt").unwrap());
+
+        write(&r, "a.txt", "two\n");
+        fs::remove_file(r.root().join("del.txt")).unwrap();
+        write(&r, "z.txt", "new\n");
+        let c2 = r.commit_all("second").unwrap();
+
+        let c2_diff = r.diff_commit_first_parent(&c2).unwrap();
+        assert!(c2_diff.contains("-one\n+two\n"));
+        assert!(c2_diff.contains("-bye\n"));
+        assert!(c2_diff.contains("+new\n"));
+
+        write(&r, "w.txt", "work\n");
+        let c1_tree = r.load_tree_for_commit(Some(&c1)).unwrap();
+        let vs_c1 = r.diff_tree_worktree(&c1_tree).unwrap();
+        assert!(vs_c1.contains("-one\n+two\n"));
+        assert!(vs_c1.contains("-bye\n"));
+        assert!(vs_c1.contains("+work\n"));
+        assert!(vs_c1.contains("+new\n"));
     }
 }

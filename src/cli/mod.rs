@@ -84,8 +84,10 @@ enum Cmd {
         #[arg(required_unless_present = "all")]
         paths: Vec<PathBuf>,
     },
-    /// Show uncommitted changes
-    Diff,
+    /// Show commit metadata and diff
+    Show { rev: Option<String> },
+    /// Show changes against the working tree (defaults to HEAD)
+    Diff { rev: Option<String> },
     /// Record every change in the working tree as a new draft
     Commit {
         #[arg(short = 'm', long)]
@@ -187,7 +189,8 @@ pub async fn run() -> SdResult<()> {
         Cmd::Resolve { paths } => local_cmds::resolve(&paths),
         Cmd::Rm { paths } => local_cmds::rm(&paths),
         Cmd::Restore { all, paths } => local_cmds::restore(&paths, all),
-        Cmd::Diff => local_cmds::diff(),
+        Cmd::Show { rev } => local_cmds::show(rev.as_deref()),
+        Cmd::Diff { rev } => local_cmds::diff(rev.as_deref()),
         Cmd::Commit { message } => local_cmds::commit(&message),
         Cmd::Amend { message } => local_cmds::amend(message.as_deref()),
         Cmd::Uncommit => local_cmds::uncommit(),
