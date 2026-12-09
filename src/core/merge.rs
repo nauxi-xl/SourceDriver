@@ -1,6 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
 
 use chrono::{SecondsFormat, Utc};
 use diffy::{ConflictStyle, MergeOptions};
@@ -8,9 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::object::{Author, Commit, CommitSource, ObjectId, Tree, TreeEntry};
 use crate::core::path::{detect_case_collisions, validate_platform_path};
-use crate::core::repo::{
-    prune_empty_parents, rel_to_os_path, set_file_executable, LocalRepo,
-};
+use crate::core::repo::{remove_worktree_file, write_worktree_file, LocalRepo};
 use crate::error::{SdError, SdResult};
 
 /// Category of conflict encountered during a 3-way merge.
@@ -119,6 +116,120 @@ pub fn merge_commit(
     }
 
     apply_conflicted_merge(repo, target_commit, actions)
+}
+
+/// Aborts an in-progress merge, restoring only merge-touched paths to `HEAD`,
+/// deleting merge-created additions and `.remote-conflict` sidecars, and preserving
+/// unrelated dirty edits and untracked files.
+pub fn merge_abort(repo: &LocalRepo) -> SdResult<()> {
+    let merge_head = repo.read_merge_head()?;
+    let conflicts_path = repo.sd_dir().join("merge_conflicts.json");
+    let has_conflicts_file = conflicts_path.is_file();
+
+    if merge_head.is_none() && !has_conflicts_file {
+        return Err(SdError::Other("no merge in progress".into()));
+    }
+
+    let conflicts: Vec<MergeConflict> = if has_conflicts_file {
+        serde_json::from_slice(&fs::read(&conflicts_path)?)?
+    } else {
+        Vec::new()
+    };
+
+    let head_oid = repo.resolve_head_commit()?;
+    let head_tree = repo.load_tree_for_commit(head_oid.as_ref())?;
+    let head_map: HashMap<&str, &TreeEntry> = head_tree
+        .entries
+        .iter()
+        .map(|e| (e.path.as_str(), e))
+        .collect();
+
+    let mut removals: BTreeSet<String> = BTreeSet::new();
+    let mut restores: BTreeSet<String> = BTreeSet::new();
+
+    for conflict in &conflicts {
+        if let Some(sidecar) = &conflict.remote_copy_path {
+            validate_platform_path(sidecar)?;
+            removals.insert(sidecar.clone());
+        }
+    }
+
+    if let Some(ref target_oid) = merge_head {
+        let base_tree = match head_oid.as_ref() {
+            Some(local_oid) => match repo.find_lca(local_oid, target_oid)? {
+                Some(base_oid) => repo.load_tree_for_commit(Some(&base_oid))?,
+                None => Tree::new(Vec::new()),
+            },
+            None => Tree::new(Vec::new()),
+        };
+        let target_tree = repo.load_tree_for_commit(Some(target_oid))?;
+        let actions = build_merge_plan(repo, &base_tree, &head_tree, &target_tree)?;
+
+        for action in actions {
+            match action {
+                PathAction::KeepLocal(_) | PathAction::KeepDeleted => {}
+                PathAction::WriteExisting(entry) => {
+                    // Remote-only additions are absent from HEAD (remove); remote-only edits to
+                    // existing HEAD files are present in HEAD (restore).
+                    record_head_restore_or_remove(&head_map, &entry.path, &mut restores, &mut removals)?;
+                }
+                PathAction::WriteMergedText { path, .. }
+                | PathAction::ConflictText { path, .. }
+                | PathAction::ConflictModifyDeleteKeepLocal { path }
+                | PathAction::DeleteLocal(path) => {
+                    record_head_restore_or_remove(&head_map, &path, &mut restores, &mut removals)?;
+                }
+                PathAction::ConflictBinary {
+                    path, sidecar_path, ..
+                } => {
+                    validate_platform_path(&sidecar_path)?;
+                    removals.insert(sidecar_path);
+                    record_head_restore_or_remove(&head_map, &path, &mut restores, &mut removals)?;
+                }
+                PathAction::ConflictModifyDeleteRemoteSidecar { sidecar_path, .. } => {
+                    validate_platform_path(&sidecar_path)?;
+                    removals.insert(sidecar_path);
+                }
+            }
+        }
+    } else {
+        for conflict in &conflicts {
+            record_head_restore_or_remove(&head_map, &conflict.path, &mut restores, &mut removals)?;
+        }
+    }
+
+    let mut to_write: Vec<(&TreeEntry, Vec<u8>)> = Vec::with_capacity(restores.len());
+    for path in &restores {
+        let entry = head_map[path.as_str()];
+        validate_platform_path(&entry.path)?;
+        to_write.push((entry, repo.store().read_blob(&entry.blob)?));
+    }
+
+    // Remove merge-created files/sidecars before restoring HEAD files so file/dir replacements work.
+    for path in &removals {
+        remove_worktree_file(repo.root(), path)?;
+    }
+    for (entry, bytes) in to_write {
+        write_worktree_file(repo.root(), &entry.path, &bytes, entry.executable)?;
+    }
+
+    repo.clear_merge_state()?;
+    Ok(())
+}
+
+fn record_head_restore_or_remove(
+    head_map: &HashMap<&str, &TreeEntry>,
+    path: &str,
+    restores: &mut BTreeSet<String>,
+    removals: &mut BTreeSet<String>,
+) -> SdResult<()> {
+    validate_platform_path(path)?;
+    if head_map.contains_key(path) {
+        restores.insert(path.to_string());
+    } else {
+        removals.insert(path.to_string());
+    }
+    Ok(())
 }
 
 enum PathAction {
@@ -555,11 +666,7 @@ fn apply_conflicted_merge(
     }
 
     for path in deletes {
-        let disk_path = rel_to_os_path(repo.root(), &path);
-        if disk_path.is_file() {
-            fs::remove_file(&disk_path)?;
-            prune_empty_parents(&disk_path, repo.root());
-        }
+        remove_worktree_file(repo.root(), &path)?;
     }
 
     for (path, bytes, executable) in writes {
@@ -569,16 +676,6 @@ fn apply_conflicted_merge(
     let conflicts_json = serde_json::to_vec_pretty(&conflicts)?;
     repo.write_merge_state(target_commit, &conflicts_json)?;
     Ok(MergeOutcome::Conflicted(conflicts))
-}
-
-fn write_worktree_file(root: &Path, rel: &str, bytes: &[u8], executable: bool) -> SdResult<()> {
-    let disk_path = rel_to_os_path(root, rel);
-    if let Some(parent) = disk_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&disk_path, bytes)?;
-    set_file_executable(&disk_path, executable)?;
-    Ok(())
 }
 
 fn sidecar_path_for(path: &str) -> String {
@@ -1173,5 +1270,227 @@ mod tests {
             fs::read_to_string(root.join("a").join("nested").join("b.txt")).unwrap(),
             "dir-content\n"
         );
+    }
+
+    #[test] // Review Focus #3
+    fn merge_abort_restores_only_merge_touched_paths_and_preserves_unrelated_edits_and_untracked() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = LocalRepo::init(root, "main").unwrap();
+
+        fs::write(root.join("text_conflict.txt"), "line1\nbase\nline3\n").unwrap();
+        fs::write(root.join("bin_conflict.bin"), b"\x00\x01base").unwrap();
+        fs::write(root.join("del_local.txt"), "delete-me-from-remote\n").unwrap();
+        fs::write(root.join("unrelated.txt"), "head-unrelated\n").unwrap();
+        fs::write(root.join("gone.txt"), "base-gone\n").unwrap();
+        repo.commit_all("base").unwrap();
+
+        // Remote branch creates:
+        // (a) text conflict, (b) binary conflict, (c) WriteExisting remote-only file,
+        // (d) DeleteLocal deletion, (f) ModifyDelete modification on gone.txt
+        repo.checkout("remote", true).unwrap();
+        fs::write(root.join("text_conflict.txt"), "line1\nremote\nline3\n").unwrap();
+        fs::write(root.join("bin_conflict.bin"), b"\x00\x09remote").unwrap();
+        fs::create_dir_all(root.join("remote_only")).unwrap();
+        fs::write(root.join("remote_only").join("added.txt"), "remote-added\n").unwrap();
+        repo.remove_paths(&[Path::new("del_local.txt")]).unwrap();
+        fs::write(root.join("gone.txt"), "remote-modified-gone\n").unwrap();
+        let c_remote = repo.commit_all("remote").unwrap();
+
+        // Local main diverges on text/binary and deletes gone.txt
+        repo.checkout("main", false).unwrap();
+        fs::write(root.join("text_conflict.txt"), "line1\nlocal\nline3\n").unwrap();
+        fs::write(root.join("bin_conflict.bin"), b"\x00\x05local").unwrap();
+        repo.remove_paths(&[Path::new("gone.txt")]).unwrap();
+        let c_local = repo.commit_all("local").unwrap();
+
+        // (e) Pre-existing unrelated dirty edit on a HEAD file untouched by merge
+        fs::write(root.join("unrelated.txt"), "dirty-unrelated-keep\n").unwrap();
+        // (f) Untracked file sitting at locally-deleted ModifyDelete path
+        fs::write(root.join("gone.txt"), "untracked-at-gone\n").unwrap();
+
+        let outcome = merge_commit(&repo, &c_remote, false, None).unwrap();
+        assert!(matches!(outcome, MergeOutcome::Conflicted(ref c) if c.len() == 3));
+        assert!(root.join("bin_conflict.bin.remote-conflict").is_file());
+        assert!(root.join("gone.txt.remote-conflict").is_file());
+        assert!(root.join("remote_only").join("added.txt").is_file());
+        assert!(!root.join("del_local.txt").exists());
+
+        // Abort merge and verify scoped restoration
+        merge_abort(&repo).unwrap();
+
+        assert!(!repo.sd_dir().join("MERGE_HEAD").exists());
+        assert!(!repo.sd_dir().join("merge_conflicts.json").exists());
+        assert!(!root.join("bin_conflict.bin.remote-conflict").exists());
+        assert!(!root.join("gone.txt.remote-conflict").exists());
+        assert!(!root.join("remote_only").join("added.txt").exists());
+        assert!(!root.join("remote_only").exists());
+
+        assert_eq!(
+            fs::read_to_string(root.join("text_conflict.txt")).unwrap(),
+            "line1\nlocal\nline3\n"
+        );
+        assert_eq!(
+            fs::read(root.join("bin_conflict.bin")).unwrap(),
+            b"\x00\x05local"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("del_local.txt")).unwrap(),
+            "delete-me-from-remote\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("unrelated.txt")).unwrap(),
+            "dirty-unrelated-keep\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("gone.txt")).unwrap(),
+            "untracked-at-gone\n"
+        );
+        assert_eq!(repo.resolve_head_commit().unwrap(), Some(c_local));
+        assert!(!repo.status().unwrap().in_merge);
+
+        // Clean repo returns "no merge in progress"
+        let err = merge_abort(&repo).unwrap_err();
+        assert!(err.to_string().contains("no merge in progress"));
+
+        // Orphan merge_conflicts.json without MERGE_HEAD is handled cleanly
+        fs::write(root.join("text_conflict.txt"), "<<<<<<< LOCAL\nbroken\n").unwrap();
+        fs::write(root.join("bin_conflict.bin.remote-conflict"), b"\x00\xff").unwrap();
+        fs::write(root.join("orphan_path.txt"), "temp-conflict-file\n").unwrap();
+        fs::write(
+            repo.sd_dir().join("merge_conflicts.json"),
+            serde_json::to_vec(&vec![
+                MergeConflict {
+                    path: "text_conflict.txt".into(),
+                    kind: ConflictKind::Text,
+                    remote_copy_path: None,
+                },
+                MergeConflict {
+                    path: "bin_conflict.bin".into(),
+                    kind: ConflictKind::Binary,
+                    remote_copy_path: Some("bin_conflict.bin.remote-conflict".into()),
+                },
+                MergeConflict {
+                    path: "orphan_path.txt".into(),
+                    kind: ConflictKind::Text,
+                    remote_copy_path: None,
+                },
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+
+        merge_abort(&repo).unwrap();
+        assert!(!repo.sd_dir().join("merge_conflicts.json").exists());
+        assert!(!root.join("bin_conflict.bin.remote-conflict").exists());
+        assert!(!root.join("orphan_path.txt").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("text_conflict.txt")).unwrap(),
+            "line1\nlocal\nline3\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("unrelated.txt")).unwrap(),
+            "dirty-unrelated-keep\n"
+        );
+    }
+
+    #[test]
+    fn merge_abort_handles_clean_actions_remote_edits_modify_delete_and_unrelated_histories() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = LocalRepo::init(root, "main").unwrap();
+
+        fs::write(root.join("shared.txt"), "l1\nl2\nl3\nl4\n").unwrap();
+        fs::write(root.join("remote_edits.txt"), "base-re\n").unwrap();
+        fs::write(root.join("keep_local_md.txt"), "base-md\n").unwrap();
+        repo.commit_all("base").unwrap();
+
+        repo.checkout("remote", true).unwrap();
+        fs::write(root.join("shared.txt"), "l1-remote\nl2\nl3\nl4-remote-conflict\n").unwrap();
+        fs::write(root.join("remote_edits.txt"), "remote-updated\n").unwrap();
+        repo.remove_paths(&[Path::new("keep_local_md.txt")]).unwrap();
+        let c_remote = repo.commit_all("remote").unwrap();
+
+        repo.checkout("main", false).unwrap();
+        fs::write(root.join("shared.txt"), "l1\nl2\nl3\nl4-local-conflict\n").unwrap();
+        fs::write(root.join("keep_local_md.txt"), "local-modified-keep\n").unwrap();
+        repo.commit_all("local").unwrap();
+
+        let outcome = merge_commit(&repo, &c_remote, false, None).unwrap();
+        assert!(matches!(outcome, MergeOutcome::Conflicted(_)));
+        assert_eq!(
+            fs::read_to_string(root.join("remote_edits.txt")).unwrap(),
+            "remote-updated\n"
+        );
+
+        // User also edits ConflictModifyDeleteKeepLocal file and resolves one conflict before aborting
+        fs::write(root.join("keep_local_md.txt"), "half-resolved\n").unwrap();
+        repo.resolve_conflicts(&[Path::new("keep_local_md.txt")]).unwrap();
+
+        merge_abort(&repo).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("shared.txt")).unwrap(),
+            "l1\nl2\nl3\nl4-local-conflict\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("remote_edits.txt")).unwrap(),
+            "base-re\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("keep_local_md.txt")).unwrap(),
+            "local-modified-keep\n"
+        );
+        assert!(!repo.status().unwrap().in_merge);
+
+        // Also verify aborting a conflicted merge with unrelated histories (`find_lca == None`)
+        let tmp2 = TempDir::new().unwrap();
+        let root2 = tmp2.path();
+        let repo2 = LocalRepo::init(root2, "main").unwrap();
+        fs::write(root2.join("same.txt"), "local\n").unwrap();
+        repo2.commit_all("local root").unwrap();
+
+        let b = repo2.store().write_blob(b"orphan\n").unwrap();
+        let b2 = repo2.store().write_blob(b"other_only\n").unwrap();
+        let t = Tree::new(vec![
+            TreeEntry {
+                path: "other_only.txt".into(),
+                blob: b2.oid,
+                md5: b2.md5,
+                size: b2.size,
+                executable: false,
+            },
+            TreeEntry {
+                path: "same.txt".into(),
+                blob: b.oid,
+                md5: b.md5,
+                size: b.size,
+                executable: false,
+            },
+        ]);
+        let t_oid = repo2.store().write_tree(&t).unwrap();
+        let orphan = repo2
+            .store()
+            .write_commit(&Commit {
+                version: 1,
+                tree: t_oid,
+                parents: vec![],
+                author: Author {
+                    name: "Other".into(),
+                    email: "other@example.com".into(),
+                },
+                timestamp: "2026-12-09T00:00:00Z".into(),
+                message: "orphan".into(),
+                source: CommitSource::Cli,
+            })
+            .unwrap();
+
+        let out2 = merge_commit(&repo2, &orphan, true, None).unwrap();
+        assert!(matches!(out2, MergeOutcome::Conflicted(_)));
+        assert!(root2.join("other_only.txt").is_file());
+
+        merge_abort(&repo2).unwrap();
+        assert_eq!(fs::read_to_string(root2.join("same.txt")).unwrap(), "local\n");
+        assert!(!root2.join("other_only.txt").exists());
+        assert!(!repo2.status().unwrap().in_merge);
     }
 }

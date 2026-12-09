@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::core::merge::{merge_commit, MergeOutcome};
+use crate::core::merge::{merge_abort, merge_commit, MergeOutcome};
 use crate::core::object::{CommitSource, ObjectId};
 use crate::core::repo::LocalRepo;
 use crate::error::{SdError, SdResult};
@@ -57,6 +57,10 @@ pub fn resolve(paths: &[PathBuf]) -> SdResult<()> {
 
 pub fn rm(paths: &[PathBuf]) -> SdResult<()> {
     open()?.remove_paths(&as_refs(paths))
+}
+
+pub fn restore(paths: &[PathBuf], all: bool) -> SdResult<()> {
+    open()?.restore_paths(&as_refs(paths), all)
 }
 
 pub fn diff() -> SdResult<()> {
@@ -148,8 +152,14 @@ pub fn checkout(create: bool, target: &str) -> SdResult<()> {
     Ok(())
 }
 
-pub fn merge(branch: &str, allow_unrelated: bool) -> SdResult<()> {
+pub fn merge(branch: Option<&str>, allow_unrelated: bool, abort: bool) -> SdResult<()> {
     let repo = open()?;
+    if abort {
+        merge_abort(&repo)?;
+        println!("Merge aborted.");
+        return Ok(());
+    }
+    let branch = branch.ok_or_else(|| SdError::Other("missing branch name".into()))?;
     let target = repo
         .read_ref(&format!("refs/heads/{branch}"))?
         .ok_or_else(|| SdError::Other(format!("unknown branch '{branch}'")))?;

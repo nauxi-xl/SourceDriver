@@ -417,14 +417,76 @@ impl LocalRepo {
         }
 
         for rel in &files_to_delete {
-            let disk_path = rel_to_os_path(&self.root, rel);
-            if disk_path.is_file() {
-                fs::remove_file(&disk_path)?;
-                prune_empty_parents(&disk_path, &self.root);
-            }
+            remove_worktree_file(&self.root, rel)?;
         }
 
         self.clear_resolved_conflicts(&resolved_conflicts)?;
+        Ok(())
+    }
+
+    /// Restores tracked files from `HEAD` to the working tree while leaving untracked files
+    /// untouched. Refuses to run when a merge or unresolved conflict is in progress.
+    pub fn restore_paths(&self, paths: &[&Path], all: bool) -> SdResult<()> {
+        if self.read_merge_head()?.is_some() || !self.read_conflict_paths()?.is_empty() {
+            return Err(SdError::Other(
+                "a merge is in progress; run `sd merge --abort` to abort or `sd resolve`/`sd commit` to finish".into(),
+            ));
+        }
+        if !all && paths.is_empty() {
+            return Err(SdError::Other(
+                "no paths specified; pass pathspecs or --all".into(),
+            ));
+        }
+
+        let head_tree = self.load_tree_for_commit(self.resolve_head_commit()?.as_ref())?;
+        let mut selected: BTreeMap<&str, &TreeEntry> = BTreeMap::new();
+
+        if all {
+            for entry in &head_tree.entries {
+                selected.insert(entry.path.as_str(), entry);
+            }
+        } else {
+            for path in paths {
+                match self.resolve_input_path(path)? {
+                    None => {
+                        if head_tree.entries.is_empty() {
+                            return Err(SdError::Other(
+                                "pathspec '.' did not match any files in HEAD".into(),
+                            ));
+                        }
+                        for entry in &head_tree.entries {
+                            selected.insert(entry.path.as_str(), entry);
+                        }
+                    }
+                    Some(rel) => {
+                        let prefix = format!("{rel}/");
+                        let mut matched = false;
+                        for entry in &head_tree.entries {
+                            if entry.path == rel || entry.path.starts_with(&prefix) {
+                                selected.insert(entry.path.as_str(), entry);
+                                matched = true;
+                            }
+                        }
+                        if !matched {
+                            return Err(SdError::Other(format!(
+                                "pathspec '{rel}' did not match any files in HEAD"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut to_write: Vec<(&TreeEntry, Vec<u8>)> = Vec::with_capacity(selected.len());
+        for entry in selected.into_values() {
+            validate_platform_path(&entry.path)?;
+            to_write.push((entry, self.store.read_blob(&entry.blob)?));
+        }
+
+        for (entry, bytes) in to_write {
+            write_worktree_file(&self.root, &entry.path, &bytes, entry.executable)?;
+        }
+
         Ok(())
     }
 
@@ -809,11 +871,7 @@ impl LocalRepo {
         }
 
         for entry in &diff.deleted {
-            let disk_path = rel_to_os_path(&self.root, &entry.path);
-            if disk_path.is_file() {
-                fs::remove_file(&disk_path)?;
-                prune_empty_parents(&disk_path, &self.root);
-            }
+            remove_worktree_file(&self.root, &entry.path)?;
         }
 
         for entry in diff
@@ -821,13 +879,7 @@ impl LocalRepo {
             .iter()
             .chain(diff.modified.iter().map(|(_, new_e)| new_e))
         {
-            let disk_path = rel_to_os_path(&self.root, &entry.path);
-            if let Some(parent) = disk_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let bytes = &blobs[&entry.blob];
-            fs::write(&disk_path, bytes)?;
-            set_file_executable(&disk_path, entry.executable)?;
+            write_worktree_file(&self.root, &entry.path, &blobs[&entry.blob], entry.executable)?;
         }
 
         Ok(())
@@ -1027,7 +1079,7 @@ impl LocalRepo {
         Ok(())
     }
 
-    fn clear_merge_state(&self) -> SdResult<()> {
+    pub(crate) fn clear_merge_state(&self) -> SdResult<()> {
         let merge_head = self.sd_dir.join("MERGE_HEAD");
         if merge_head.exists() {
             fs::remove_file(merge_head)?;
@@ -1210,6 +1262,30 @@ pub(crate) fn rel_to_os_path(root: &Path, rel_posix: &str) -> PathBuf {
         path.push(seg);
     }
     path
+}
+
+pub(crate) fn write_worktree_file(
+    root: &Path,
+    rel: &str,
+    bytes: &[u8],
+    executable: bool,
+) -> SdResult<()> {
+    let disk_path = rel_to_os_path(root, rel);
+    if let Some(parent) = disk_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&disk_path, bytes)?;
+    set_file_executable(&disk_path, executable)?;
+    Ok(())
+}
+
+pub(crate) fn remove_worktree_file(root: &Path, rel: &str) -> SdResult<()> {
+    let disk_path = rel_to_os_path(root, rel);
+    if disk_path.is_file() {
+        fs::remove_file(&disk_path)?;
+        prune_empty_parents(&disk_path, root);
+    }
+    Ok(())
 }
 
 pub(crate) fn prune_empty_parents(file_path: &Path, stop_at: &Path) {
@@ -1854,5 +1930,73 @@ mod tests {
         let remote_out = repo.checkout("drive/main", false).unwrap();
         assert_eq!(remote_out, c1);
         assert_eq!(repo.head().unwrap(), HeadState::Detached(c1));
+    }
+
+    #[test]
+    fn restore_paths_recovers_modified_and_deleted_keeps_untracked_and_blocks_during_merge() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = LocalRepo::init(root, "main").unwrap();
+
+        fs::write(root.join("a.txt"), "original a\n").unwrap();
+        fs::create_dir_all(root.join("dir")).unwrap();
+        let b_path = root.join("dir").join("b.txt");
+        fs::write(&b_path, "original b\n").unwrap();
+        set_file_executable(&b_path, true).unwrap();
+        let c1 = repo.commit_all("init").unwrap();
+
+        // Modify a.txt, delete dir/b.txt (and empty dir), and create untracked new.txt
+        fs::write(root.join("a.txt"), "edited a\n").unwrap();
+        fs::remove_file(&b_path).unwrap();
+        fs::remove_dir(root.join("dir")).unwrap();
+        fs::write(root.join("new.txt"), "keep me\n").unwrap();
+
+        // Single-path restore recovers a.txt without touching dir/b.txt or new.txt
+        repo.restore_paths(&[Path::new("a.txt")], false).unwrap();
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "original a\n");
+        assert!(!b_path.exists());
+        assert_eq!(fs::read_to_string(root.join("new.txt")).unwrap(), "keep me\n");
+
+        // Unknown pathspec errors without mutating earlier valid pathspecs
+        fs::write(root.join("a.txt"), "edited again\n").unwrap();
+        let err = repo
+            .restore_paths(&[Path::new("a.txt"), Path::new("nonexistent.txt")], false)
+            .unwrap_err();
+        assert!(err.to_string().contains("nonexistent.txt"));
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "edited again\n");
+
+        // `--all` restores modified a.txt and deleted dir/b.txt + exec bit while keeping new.txt
+        repo.restore_paths(&[], true).unwrap();
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "original a\n");
+        assert_eq!(fs::read_to_string(&b_path).unwrap(), "original b\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&b_path).unwrap().permissions().mode();
+            assert_ne!(mode & 0o111, 0, "expected executable bit restored on dir/b.txt");
+        }
+        assert_eq!(fs::read_to_string(root.join("new.txt")).unwrap(), "keep me\n");
+        let st = repo.status().unwrap();
+        assert!(st.changes.modified.is_empty());
+        assert!(st.changes.deleted.is_empty());
+        assert_eq!(st.changes.added, vec!["new.txt".to_string()]);
+
+        // Directory prefix and `.` pathspecs also work
+        fs::remove_file(&b_path).unwrap();
+        repo.restore_paths(&[Path::new("dir")], false).unwrap();
+        assert_eq!(fs::read_to_string(&b_path).unwrap(), "original b\n");
+
+        fs::write(root.join("a.txt"), "temp edit\n").unwrap();
+        repo.restore_paths(&[Path::new(".")], false).unwrap();
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "original a\n");
+
+        // Refuses during merge when MERGE_HEAD exists, suggesting `sd merge --abort`
+        fs::write(repo.sd_dir().join("MERGE_HEAD"), format!("{c1}\n")).unwrap();
+        fs::write(root.join("a.txt"), "during-merge\n").unwrap();
+        let err = repo.restore_paths(&[Path::new("a.txt")], false).unwrap_err();
+        assert!(err.to_string().contains("sd merge --abort"));
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "during-merge\n");
+        let err_all = repo.restore_paths(&[], true).unwrap_err();
+        assert!(err_all.to_string().contains("sd merge --abort"));
     }
 }

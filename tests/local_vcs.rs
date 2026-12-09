@@ -112,3 +112,79 @@ fn cli_draft_workflow_commit_amend_uncommit_drafts() {
     sd(p, &["push"]).failure();
     sd(p, &["publish", "-m", "x"]).failure().code(1);
 }
+
+#[test]
+fn cli_restore_and_merge_abort() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    sd(p, &["init"]).success();
+    std::fs::write(p.join("a.txt"), "one\n").unwrap();
+    std::fs::create_dir_all(p.join("dir")).unwrap();
+    std::fs::write(p.join("dir").join("b.txt"), "two\n").unwrap();
+    sd(p, &["commit", "-m", "base"]).success();
+
+    // Mutate a.txt, delete dir/b.txt, add untracked u.txt
+    std::fs::write(p.join("a.txt"), "dirty a\n").unwrap();
+    std::fs::remove_file(p.join("dir").join("b.txt")).unwrap();
+    std::fs::write(p.join("u.txt"), "untracked\n").unwrap();
+
+    // CLI argument validation
+    sd(p, &["restore"]).failure();
+    sd(p, &["restore", "--all", "a.txt"]).failure();
+
+    // `sd restore <file>` restores only a.txt
+    sd(p, &["restore", "a.txt"]).success();
+    assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "one\n");
+    assert!(!p.join("dir").join("b.txt").exists());
+    assert_eq!(std::fs::read_to_string(p.join("u.txt")).unwrap(), "untracked\n");
+
+    // `sd restore --all` restores all tracked files while keeping untracked u.txt
+    std::fs::write(p.join("a.txt"), "dirty a2\n").unwrap();
+    sd(p, &["restore", "--all"]).success();
+    assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "one\n");
+    assert_eq!(std::fs::read_to_string(p.join("dir").join("b.txt")).unwrap(), "two\n");
+    assert_eq!(std::fs::read_to_string(p.join("u.txt")).unwrap(), "untracked\n");
+    std::fs::remove_file(p.join("u.txt")).unwrap();
+
+    // Conflicted merge + `sd merge --abort`
+    sd(p, &["checkout", "-b", "other"]).success();
+    std::fs::write(p.join("a.txt"), "other\n").unwrap();
+    std::fs::write(p.join("remote_only.txt"), "remote\n").unwrap();
+    sd(p, &["commit", "-m", "other"]).success();
+
+    sd(p, &["checkout", "main"]).success();
+    std::fs::write(p.join("a.txt"), "main\n").unwrap();
+    sd(p, &["commit", "-m", "main"]).success();
+
+    // Keep an unrelated dirty edit on dir/b.txt and an untracked file u.txt
+    std::fs::write(p.join("dir").join("b.txt"), "keep dirty\n").unwrap();
+    std::fs::write(p.join("u.txt"), "untracked\n").unwrap();
+
+    sd(p, &["merge", "other"])
+        .failure()
+        .code(1)
+        .stdout(predicate::str::contains("CONFLICT"));
+    assert!(p.join("remote_only.txt").is_file());
+
+    // `sd restore` is blocked during merge
+    sd(p, &["restore", "a.txt"])
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("sd merge --abort"));
+
+    // `sd merge --abort` restores a.txt, removes remote_only.txt, preserves dir/b.txt & u.txt
+    sd(p, &["merge", "--abort"]).success();
+    assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "main\n");
+    assert!(!p.join("remote_only.txt").exists());
+    assert_eq!(std::fs::read_to_string(p.join("dir").join("b.txt")).unwrap(), "keep dirty\n");
+    assert_eq!(std::fs::read_to_string(p.join("u.txt")).unwrap(), "untracked\n");
+    sd(p, &["status"])
+        .success()
+        .stdout(predicate::str::contains("modified:   dir/b.txt").and(predicate::str::contains("new file:   u.txt")));
+
+    // `sd merge --abort` errors when no merge is in progress
+    sd(p, &["merge", "--abort"])
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("no merge in progress"));
+}

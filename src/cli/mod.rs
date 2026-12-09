@@ -77,6 +77,13 @@ enum Cmd {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
+    /// Restore working tree files from HEAD
+    Restore {
+        #[arg(long, conflicts_with = "paths")]
+        all: bool,
+        #[arg(required_unless_present = "all")]
+        paths: Vec<PathBuf>,
+    },
     /// Show uncommitted changes
     Diff,
     /// Record every change in the working tree as a new draft
@@ -114,9 +121,12 @@ enum Cmd {
     },
     /// Merge a branch into the current branch
     Merge {
-        branch: String,
-        #[arg(long = "allow-unrelated-histories")]
+        #[arg(required_unless_present = "abort")]
+        branch: Option<String>,
+        #[arg(long = "allow-unrelated-histories", conflicts_with = "abort")]
         allow_unrelated: bool,
+        #[arg(long, conflicts_with = "branch")]
+        abort: bool,
     },
     /// Download remote history and detect Drive web edits
     Fetch,
@@ -176,6 +186,7 @@ pub async fn run() -> SdResult<()> {
         }
         Cmd::Resolve { paths } => local_cmds::resolve(&paths),
         Cmd::Rm { paths } => local_cmds::rm(&paths),
+        Cmd::Restore { all, paths } => local_cmds::restore(&paths, all),
         Cmd::Diff => local_cmds::diff(),
         Cmd::Commit { message } => local_cmds::commit(&message),
         Cmd::Amend { message } => local_cmds::amend(message.as_deref()),
@@ -184,7 +195,9 @@ pub async fn run() -> SdResult<()> {
         Cmd::Log { oneline, n } => local_cmds::log(oneline, n),
         Cmd::Branch { name, delete } => local_cmds::branch(name, delete),
         Cmd::Checkout { create, target } => local_cmds::checkout(create, &target),
-        Cmd::Merge { branch, allow_unrelated } => local_cmds::merge(&branch, allow_unrelated),
+        Cmd::Merge { branch, allow_unrelated, abort } => {
+            local_cmds::merge(branch.as_deref(), allow_unrelated, abort)
+        }
         Cmd::Fetch => remote_cmds::fetch().await,
         Cmd::Pull { allow_unrelated } => remote_cmds::pull(allow_unrelated).await,
         Cmd::Publish { message, description, resume } => {
