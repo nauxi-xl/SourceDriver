@@ -8,8 +8,8 @@ use std::fs;
 use chrono::{SecondsFormat, Utc};
 
 use crate::core::diff::format_unified_diff;
-use crate::core::object::{Author, Commit, CommitSource, ObjectId, Tree};
-use crate::core::repo::{collect_branch_refs, rel_to_os_path, HeadState, Index, IndexEntry, LocalRepo};
+use crate::core::object::{Author, Commit, CommitSource, ObjectId};
+use crate::core::repo::{collect_branch_refs, rel_to_os_path, HeadState, LocalRepo};
 use crate::error::{SdError, SdResult};
 
 /// Working-tree changes relative to `HEAD` (what the next `sd commit` would record).
@@ -125,37 +125,9 @@ impl LocalRepo {
         Ok(out)
     }
 
-    /// Working-tree changes relative to `HEAD`, regardless of the internal index.
+    /// Working-tree changes relative to `HEAD`.
     pub fn worktree_changes(&self) -> SdResult<WorktreeChanges> {
-        let s = self.status()?;
-        let staged_added: BTreeSet<String> = s.staged.added.iter().map(|e| e.path.clone()).collect();
-        let unstaged_deleted: BTreeSet<String> = s.unstaged_deleted.iter().cloned().collect();
-        let added: BTreeSet<String> = staged_added
-            .iter()
-            .filter(|p| !unstaged_deleted.contains(*p))
-            .cloned()
-            .chain(s.untracked.iter().cloned())
-            .collect();
-        let deleted: BTreeSet<String> = s
-            .staged
-            .deleted
-            .iter()
-            .map(|e| e.path.clone())
-            .chain(unstaged_deleted.iter().filter(|p| !staged_added.contains(*p)).cloned())
-            .collect();
-        let modified: BTreeSet<String> = s
-            .staged
-            .modified
-            .iter()
-            .map(|(_, e)| e.path.clone())
-            .chain(s.unstaged_modified.iter().cloned())
-            .filter(|p| !added.contains(p) && !deleted.contains(p))
-            .collect();
-        Ok(WorktreeChanges {
-            added: added.into_iter().collect(),
-            modified: modified.into_iter().collect(),
-            deleted: deleted.into_iter().collect(),
-        })
+        Ok(self.status()?.changes)
     }
 
     /// Unified diff of the working tree against `HEAD`.
@@ -177,20 +149,6 @@ impl LocalRepo {
         Ok(out)
     }
 
-    /// Stages the whole working tree. Refuses while merge conflicts are unresolved, because
-    /// staging everything would silently mark them resolved.
-    fn stage_all(&self) -> SdResult<()> {
-        let conflicts = self.read_conflict_paths()?;
-        if !conflicts.is_empty() {
-            return Err(SdError::MergeConflicts(conflicts));
-        }
-        self.stage_paths(&[self.root()])
-    }
-
-    fn index_tree_oid(&self) -> SdResult<ObjectId> {
-        self.store().write_tree(&self.load_index()?.to_tree())
-    }
-
     fn head_tree_oid(&self) -> SdResult<ObjectId> {
         let tree = self.load_tree_for_commit(self.resolve_head_commit()?.as_ref())?;
         self.store().write_tree(&tree)
@@ -198,11 +156,15 @@ impl LocalRepo {
 
     /// Records every working-tree change as a new draft (no staging area).
     pub fn commit_all(&self, message: &str) -> SdResult<ObjectId> {
-        self.stage_all()?;
-        if self.read_merge_head()?.is_none() && self.index_tree_oid()? == self.head_tree_oid()? {
+        let conflicts = self.read_conflict_paths()?;
+        if !conflicts.is_empty() {
+            return Err(SdError::MergeConflicts(conflicts));
+        }
+        let tree_oid = self.store().write_tree(&self.snapshot_worktree()?)?;
+        if self.read_merge_head()?.is_none() && tree_oid == self.head_tree_oid()? {
             return Err(err("nothing to commit, working tree clean"));
         }
-        self.commit(message, None)
+        self.commit_with_tree(message, tree_oid, None)
     }
 
     /// Returns the `HEAD` commit if it is a draft that may be rewritten.
@@ -221,8 +183,7 @@ impl LocalRepo {
     /// Folds working-tree changes (and optionally a new message) into the top draft.
     pub fn amend(&self, message: Option<&str>) -> SdResult<ObjectId> {
         let (_, old) = self.rewritable_head("amend")?;
-        self.stage_all()?;
-        let tree = self.index_tree_oid()?;
+        let tree = self.store().write_tree(&self.snapshot_worktree()?)?;
         if tree == old.tree && message.is_none() {
             return Err(err("nothing to amend"));
         }
@@ -250,9 +211,7 @@ impl LocalRepo {
     pub fn uncommit(&self) -> SdResult<ObjectId> {
         let (_, old) = self.rewritable_head("uncommit")?;
         let parent = old.parents.first().cloned().ok_or_else(|| err("cannot uncommit the root commit"))?;
-        let tree = self.load_tree_for_commit(Some(&parent))?;
         self.advance_head(&parent)?;
-        self.save_index(&index_from_tree(&tree))?;
         Ok(parent)
     }
 
@@ -299,25 +258,6 @@ impl LocalRepo {
             source: CommitSource::Publish,
         };
         Ok((self.store().write_commit(&commit)?, drafts.len()))
-    }
-}
-
-fn index_from_tree(tree: &Tree) -> Index {
-    Index {
-        entries: tree
-            .entries
-            .iter()
-            .map(|e| {
-                let entry = IndexEntry {
-                    path: e.path.clone(),
-                    blob: e.blob.clone(),
-                    md5: e.md5.clone(),
-                    size: e.size,
-                    executable: e.executable,
-                };
-                (e.path.clone(), entry)
-            })
-            .collect(),
     }
 }
 

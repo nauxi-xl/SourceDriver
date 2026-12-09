@@ -16,8 +16,7 @@ fn user(n: &str) -> DriveUser {
 
 fn commit_file(repo: &LocalRepo, name: &str, body: &str, msg: &str) {
     std::fs::write(repo.root().join(name), body).unwrap();
-    repo.stage_paths(&[Path::new(name)]).unwrap();
-    repo.commit(msg, None).unwrap();
+    repo.commit_all(msg).unwrap();
 }
 
 fn read(repo: &LocalRepo, name: &str) -> String {
@@ -65,11 +64,11 @@ async fn end_to_end_team_collaboration_with_web_edits_conflicts_and_gdocs() {
     let conflicted = pull(&b, &bob, false).await.unwrap();
     assert!(matches!(conflicted.outcome, PullOutcome::Conflicted(_)));
     assert!(read(&b, "README.md").contains("<<<<<<<"));
-    assert!(matches!(b.commit("too early", None), Err(SdError::MergeConflicts(_))));
+    assert!(matches!(b.commit_all("too early"), Err(SdError::MergeConflicts(_))));
 
     std::fs::write(b.root().join("README.md"), "resolved\nline2\nline3\n").unwrap();
-    b.stage_paths(&[Path::new("README.md")]).unwrap();
-    b.commit("merge", None).unwrap();
+    b.resolve_conflicts(&[Path::new("README.md")]).unwrap();
+    b.commit_all("merge").unwrap();
     push(&b, &bob, false).await.unwrap();
 
     let live = alice.find_children(&folder, Some("README.md")).await.unwrap().remove(0);

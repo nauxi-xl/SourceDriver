@@ -365,8 +365,8 @@ mod tests {
         let doc_before = env.alice.get_file_meta(&doc.id).await.unwrap();
 
         commit_files(&env, &[("a.txt", "11")], "edit");
-        env.repo.remove_paths(&[Path::new("b.txt")], false).unwrap();
-        env.repo.commit("rm b", None).unwrap();
+        env.repo.remove_paths(&[Path::new("b.txt")]).unwrap();
+        env.repo.commit_all("rm b").unwrap();
         let r2 = push(&env.repo, &env.alice, false).await.unwrap();
         assert_eq!((r2.live_files_updated, r2.live_files_trashed, r2.live_files_created), (1, 1, 0));
         assert_eq!(child_id(&env.alice, &env.folder, "a.txt").await, a_id, "fileId must be preserved");
@@ -374,8 +374,8 @@ mod tests {
         assert!(env.alice.get_file_meta(&b_id).await.unwrap().trashed);
         assert_eq!(env.alice.get_file_meta(&doc.id).await.unwrap(), doc_before, "native doc untouched");
 
-        env.repo.remove_paths(&[Path::new("Spec.gdoc.json")], false).unwrap();
-        env.repo.commit("rm doc pointer", None).unwrap();
+        env.repo.remove_paths(&[Path::new("Spec.gdoc.json")]).unwrap();
+        env.repo.commit_all("rm doc pointer").unwrap();
         assert_eq!(push(&env.repo, &env.alice, false).await.unwrap().live_files_trashed, 1);
         assert!(env.alice.get_file_meta(&doc.id).await.unwrap().trashed);
     }

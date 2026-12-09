@@ -26,10 +26,12 @@ pub fn status() -> SdResult<()> {
     if !s.conflicts.is_empty() {
         println!("\nUnmerged paths (fix, `sd resolve <path>`, then `sd commit`):");
         s.conflicts.iter().for_each(|p| println!("  both modified: {p}"));
+    } else if s.in_merge {
+        println!("\nAll conflicts fixed; run `sd commit -m <msg>` to finish merge.");
     }
-    let ch = repo.worktree_changes()?;
+    let ch = &s.changes;
     if ch.is_empty() {
-        if s.conflicts.is_empty() {
+        if !s.in_merge && s.conflicts.is_empty() {
             println!("nothing to commit, working tree clean");
         }
     } else {
@@ -50,11 +52,11 @@ fn as_refs(paths: &[PathBuf]) -> Vec<&Path> {
 }
 
 pub fn resolve(paths: &[PathBuf]) -> SdResult<()> {
-    open()?.stage_paths(&as_refs(paths))
+    open()?.resolve_conflicts(&as_refs(paths))
 }
 
 pub fn rm(paths: &[PathBuf]) -> SdResult<()> {
-    open()?.remove_paths(&as_refs(paths), false)
+    open()?.remove_paths(&as_refs(paths))
 }
 
 pub fn diff() -> SdResult<()> {

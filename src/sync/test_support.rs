@@ -42,8 +42,7 @@ pub fn commit_files(env: &Env, files: &[(&str, &str)], msg: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, c).unwrap();
     }
-    env.repo.stage_paths(&[std::path::Path::new(".")]).unwrap();
-    env.repo.commit(msg, None).unwrap();
+    env.repo.commit_all(msg).unwrap();
 }
 
 pub async fn child_id(c: &MockDriveClient, parent: &str, name: &str) -> String {

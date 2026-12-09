@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::core::diff::{diff_trees, format_unified_diff, TreeDiff};
+use crate::core::diff::diff_trees;
+use crate::core::draft::WorktreeChanges;
 use crate::core::ignore::IgnoreMatcher;
 use crate::core::object::{sha256_id, Author, Commit, CommitSource, ObjectId, Tree, TreeEntry};
 use crate::core::path::{detect_case_collisions, normalize_rel_path, validate_platform_path};
@@ -24,40 +25,6 @@ pub struct LocalConfig {
     pub default_branch: String,
     pub author_name: String,
     pub author_email: String,
-}
-
-/// Single staged entry persisted in `.sd/index.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IndexEntry {
-    pub path: String,
-    pub blob: ObjectId,
-    pub md5: String,
-    pub size: u64,
-    pub executable: bool,
-}
-
-/// Staging index persisted in `.sd/index.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct Index {
-    pub entries: BTreeMap<String, IndexEntry>,
-}
-
-impl Index {
-    /// Converts the staging index into a sorted `Tree`.
-    pub fn to_tree(&self) -> Tree {
-        let entries = self
-            .entries
-            .values()
-            .map(|e| TreeEntry {
-                path: e.path.clone(),
-                blob: e.blob.clone(),
-                md5: e.md5.clone(),
-                size: e.size,
-                executable: e.executable,
-            })
-            .collect();
-        Tree::new(entries)
-    }
 }
 
 /// Cached metadata of a single Google Drive file/folder entry in `.sd/drive_state.json`.
@@ -86,16 +53,14 @@ pub enum HeadState {
     Detached(ObjectId),
 }
 
-/// Summary of repository status across HEAD, staging index, working tree, and conflicts.
+/// Summary of repository status across `HEAD`, working tree, and merge conflicts.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StatusReport {
+pub struct WorktreeStatus {
     pub branch: Option<String>,
     pub head_commit: Option<ObjectId>,
-    pub staged: TreeDiff,
-    pub unstaged_modified: Vec<String>,
-    pub unstaged_deleted: Vec<String>,
-    pub untracked: Vec<String>,
+    pub changes: WorktreeChanges,
     pub conflicts: Vec<String>,
+    pub in_merge: bool,
 }
 
 /// Handle to an initialized local SourceDriver repository.
@@ -138,7 +103,6 @@ impl LocalRepo {
             author_email: default_author_email(),
         };
         repo.save_config(&config)?;
-        repo.save_index(&Index::default())?;
         repo.save_drive_state(&DriveState::default())?;
         repo.set_head(&HeadState::Branch(default_branch.to_string()))?;
 
@@ -193,22 +157,6 @@ impl LocalRepo {
     pub fn save_config(&self, config: &LocalConfig) -> SdResult<()> {
         let bytes = serde_json::to_vec_pretty(config)?;
         atomic_write(&self.sd_dir.join("config.json"), &bytes)
-    }
-
-    /// Loads `.sd/index.json`.
-    pub fn load_index(&self) -> SdResult<Index> {
-        let path = self.sd_dir.join("index.json");
-        if !path.exists() {
-            return Ok(Index::default());
-        }
-        let bytes = fs::read(&path)?;
-        Ok(serde_json::from_slice(&bytes)?)
-    }
-
-    /// Atomically saves `.sd/index.json`.
-    pub fn save_index(&self, index: &Index) -> SdResult<()> {
-        let bytes = serde_json::to_vec_pretty(index)?;
-        atomic_write(&self.sd_dir.join("index.json"), &bytes)
     }
 
     /// Loads `.sd/drive_state.json`.
@@ -346,114 +294,52 @@ impl LocalRepo {
         Ok(oid)
     }
 
-    /// Stages files or directories into `.sd/index.json`, honoring `.sdignore` and path rules.
-    pub fn stage_paths(&self, paths: &[&Path]) -> SdResult<()> {
-        let mut index = self.load_index()?;
-        let ignore = self.ignore_matcher()?;
-        let conflict_paths: HashSet<String> =
-            self.read_conflict_paths()?.into_iter().collect();
-        let mut resolved_paths = HashSet::new();
+    /// Marks conflicted paths (exact file, directory prefix, or `.`) as resolved in
+    /// `.sd/merge_conflicts.json` without deleting `.remote-conflict` sidecars.
+    pub fn resolve_conflicts(&self, paths: &[&Path]) -> SdResult<()> {
+        let conflict_paths = self.read_conflict_paths()?;
+        let mut resolved = HashSet::new();
 
         for path in paths {
             match self.resolve_input_path(path)? {
                 None => {
-                    let disk_files = self.scan_worktree_files(&ignore)?;
-                    self.sync_scanned_entries(&disk_files, None, &mut index, &mut resolved_paths)?;
-                    self.resolve_conflicts_in_scope(
-                        &disk_files,
-                        None,
-                        None,
-                        &conflict_paths,
-                        &mut index,
-                        &mut resolved_paths,
-                    )?;
+                    if conflict_paths.is_empty() {
+                        return Err(SdError::Other(
+                            "pathspec '.' did not match any unresolved conflicts".into(),
+                        ));
+                    }
+                    resolved.extend(conflict_paths.iter().cloned());
                 }
                 Some(rel) => {
-                    let abs = rel_to_os_path(&self.root, &rel);
-                    if is_implicit_sd_or_git(&rel) {
-                        continue;
+                    let prefix = format!("{rel}/");
+                    let matched: Vec<String> = conflict_paths
+                        .iter()
+                        .filter(|c| *c == &rel || c.starts_with(&prefix))
+                        .cloned()
+                        .collect();
+                    if matched.is_empty() {
+                        return Err(SdError::Other(format!(
+                            "pathspec '{rel}' did not match any unresolved conflicts"
+                        )));
                     }
-
-                    if abs.is_dir() {
-                        let prefix = format!("{rel}/");
-                        let mut disk_files = BTreeMap::new();
-                        if !ignore.is_ignored(&rel, true) {
-                            scan_dir_files(&abs, &rel, &ignore, &mut disk_files)?;
-                        }
-                        let scanned: BTreeSet<String> = disk_files.into_keys().collect();
-                        self.sync_scanned_entries(
-                            &scanned,
-                            Some(&prefix),
-                            &mut index,
-                            &mut resolved_paths,
-                        )?;
-                        self.resolve_conflicts_in_scope(
-                            &scanned,
-                            Some(&prefix),
-                            Some(&rel),
-                            &conflict_paths,
-                            &mut index,
-                            &mut resolved_paths,
-                        )?;
-                    } else if abs.is_file() {
-                        if !ignore.is_ignored(&rel, false)
-                            || index.entries.contains_key(&rel)
-                            || conflict_paths.contains(&rel)
-                        {
-                            self.stage_single_file(&rel, &mut index)?;
-                            resolved_paths.insert(rel);
-                        }
-                    } else {
-                        let prefix = format!("{rel}/");
-                        let mut matched_deleted = false;
-                        if index.entries.remove(&rel).is_some() {
-                            resolved_paths.insert(rel.clone());
-                            matched_deleted = true;
-                        }
-                        let under_dir: Vec<String> = index
-                            .entries
-                            .keys()
-                            .filter(|k| k.starts_with(&prefix))
-                            .cloned()
-                            .collect();
-                        for k in under_dir {
-                            index.entries.remove(&k);
-                            resolved_paths.insert(k);
-                            matched_deleted = true;
-                        }
-                        for c in &conflict_paths {
-                            if c == &rel || c.starts_with(&prefix) {
-                                resolved_paths.insert(c.clone());
-                                matched_deleted = true;
-                            }
-                        }
-                        if !matched_deleted {
-                            return Err(SdError::Other(format!(
-                                "pathspec '{rel}' did not match any files"
-                            )));
-                        }
-                    }
+                    resolved.extend(matched);
                 }
             }
         }
 
-        let all_paths: Vec<String> = index.entries.keys().cloned().collect();
-        let collisions = detect_case_collisions(&all_paths);
-        if let Some((a, b)) = collisions.into_iter().next() {
-            return Err(SdError::PathCollision { paths: vec![a, b] });
-        }
-
-        self.save_index(&index)?;
-        self.clear_resolved_conflicts(&resolved_paths)?;
+        self.clear_resolved_conflicts(&resolved)?;
         Ok(())
     }
 
-    /// Removes tracked paths from the index (and from disk unless `cached_only` is true).
-    pub fn remove_paths(&self, paths: &[&Path], cached_only: bool) -> SdResult<()> {
-        let mut index = self.load_index()?;
+    /// Removes matched files from disk (pruning empty parent directories) and clears matching
+    /// unresolved merge conflicts. Rejects `.` and errors if any pathspec matches nothing.
+    pub fn remove_paths(&self, paths: &[&Path]) -> SdResult<()> {
+        let head_tree = self.load_tree_for_commit(self.resolve_head_commit()?.as_ref())?;
+        let head_paths: BTreeSet<String> = head_tree.entries.into_iter().map(|e| e.path).collect();
         let conflict_paths = self.read_conflict_paths()?;
-        let mut to_remove = Vec::new();
-        let mut conflict_only_resolved = Vec::new();
+
+        let mut files_to_delete = BTreeSet::new();
+        let mut resolved_conflicts = HashSet::new();
 
         for path in paths {
             let rel = match self.resolve_input_path(path)? {
@@ -466,164 +352,177 @@ impl LocalRepo {
                 }
             };
             let prefix = format!("{rel}/");
-            let matched: Vec<String> = index
-                .entries
-                .keys()
-                .filter(|k| *k == &rel || k.starts_with(&prefix))
-                .cloned()
-                .collect();
-            let matched_conflicts: Vec<String> = conflict_paths
-                .iter()
-                .filter(|c| *c == &rel || c.starts_with(&prefix))
-                .cloned()
-                .collect();
-            if matched.is_empty() && matched_conflicts.is_empty() {
-                return Err(SdError::Other(format!(
-                    "pathspec '{rel}' did not match any tracked files"
-                )));
-            }
-            to_remove.extend(matched);
-            conflict_only_resolved.extend(matched_conflicts);
-        }
+            let mut matched_any = false;
 
-        let mut removed_set = HashSet::new();
-        for rel in to_remove {
-            index.entries.remove(&rel);
-            if !cached_only {
-                let disk_path = rel_to_os_path(&self.root, &rel);
-                if disk_path.is_file() {
-                    fs::remove_file(&disk_path)?;
-                    prune_empty_parents(&disk_path, &self.root);
+            if !is_implicit_sd_or_git(&rel) {
+                let abs = rel_to_os_path(&self.root, &rel);
+                match fs::symlink_metadata(&abs) {
+                    Ok(meta) if meta.is_file() => {
+                        files_to_delete.insert(rel.clone());
+                        matched_any = true;
+                    }
+                    Ok(meta) if meta.is_dir() => {
+                        let mut dir_files = BTreeSet::new();
+                        scan_dir_files(&abs, &rel, None, &mut dir_files)?;
+                        if !dir_files.is_empty() {
+                            files_to_delete.extend(dir_files);
+                            matched_any = true;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(e) => return Err(e.into()),
                 }
             }
-            removed_set.insert(rel);
-        }
-        removed_set.extend(conflict_only_resolved);
 
-        self.save_index(&index)?;
-        self.clear_resolved_conflicts(&removed_set)?;
+            if head_paths
+                .iter()
+                .any(|p| p == &rel || p.starts_with(&prefix))
+            {
+                matched_any = true;
+            }
+
+            for c in &conflict_paths {
+                if c == &rel || c.starts_with(&prefix) {
+                    resolved_conflicts.insert(c.clone());
+                    matched_any = true;
+                }
+            }
+
+            if !matched_any {
+                return Err(SdError::Other(format!(
+                    "pathspec '{rel}' did not match any files"
+                )));
+            }
+        }
+
+        for rel in &files_to_delete {
+            let disk_path = rel_to_os_path(&self.root, rel);
+            if disk_path.is_file() {
+                fs::remove_file(&disk_path)?;
+                prune_empty_parents(&disk_path, &self.root);
+            }
+        }
+
+        self.clear_resolved_conflicts(&resolved_conflicts)?;
         Ok(())
     }
 
-    /// Computes repository status across `HEAD`, staging index, working tree, and merge conflicts.
-    pub fn status(&self) -> SdResult<StatusReport> {
+    /// Computes repository status in a single pass comparing `HEAD` tree directly against disk.
+    pub fn status(&self) -> SdResult<WorktreeStatus> {
         let branch = match self.head()? {
             HeadState::Branch(b) => Some(b),
             HeadState::Detached(_) => None,
         };
         let head_commit = self.resolve_head_commit()?;
         let head_tree = self.load_tree_for_commit(head_commit.as_ref())?;
-        let index = self.load_index()?;
-        let index_tree = index.to_tree();
-        let staged = diff_trees(&head_tree, &index_tree);
-
         let ignore = self.ignore_matcher()?;
         let worktree_files = self.scan_worktree_files(&ignore)?;
 
-        let mut unstaged_modified = Vec::new();
-        let mut unstaged_deleted = Vec::new();
-        let mut untracked = Vec::new();
+        let mut head_paths = HashSet::with_capacity(head_tree.entries.len());
+        let mut modified = Vec::new();
+        let mut deleted = Vec::new();
 
-        for (path, entry) in &index.entries {
-            let disk_path = rel_to_os_path(&self.root, path);
+        for entry in &head_tree.entries {
+            head_paths.insert(entry.path.as_str());
+            let disk_path = rel_to_os_path(&self.root, &entry.path);
             if !disk_path.is_file() {
-                unstaged_deleted.push(path.clone());
+                deleted.push(entry.path.clone());
+                continue;
+            }
+            let meta = fs::metadata(&disk_path)?;
+            if meta.len() != entry.size
+                || meta_is_executable(&meta, entry.executable) != entry.executable
+            {
+                modified.push(entry.path.clone());
                 continue;
             }
             let bytes = fs::read(&disk_path)?;
-            let exec = is_file_executable(&disk_path, entry.executable);
-            if bytes.len() as u64 != entry.size
-                || sha256_id(&bytes) != entry.blob
-                || exec != entry.executable
-            {
-                unstaged_modified.push(path.clone());
+            if sha256_id(&bytes) != entry.blob {
+                modified.push(entry.path.clone());
             }
         }
 
+        let mut added = Vec::new();
         for path in worktree_files {
-            if !index.entries.contains_key(&path) {
-                untracked.push(path);
+            if !head_paths.contains(path.as_str()) {
+                added.push(path);
             }
         }
+        modified.sort();
+        deleted.sort();
 
         let conflicts = self.read_conflict_paths()?;
+        let in_merge = self.read_merge_head()?.is_some() || !conflicts.is_empty();
 
-        Ok(StatusReport {
+        Ok(WorktreeStatus {
             branch,
             head_commit,
-            staged,
-            unstaged_modified,
-            unstaged_deleted,
-            untracked,
+            changes: WorktreeChanges {
+                added,
+                modified,
+                deleted,
+            },
             conflicts,
+            in_merge,
         })
     }
 
-    /// Returns unified diff between staging index and working tree.
-    pub fn diff_worktree(&self) -> SdResult<String> {
-        let index = self.load_index()?;
-        let mut out = String::new();
+    /// Snapshots the working tree into a sorted `Tree`, writing blobs to the object store.
+    /// Preserves tracked files from `HEAD` even if newly matched by `.sdignore`, and enforces
+    /// cross-platform path validation and case-insensitive collision detection.
+    pub fn snapshot_worktree(&self) -> SdResult<Tree> {
+        let ignore = self.ignore_matcher()?;
+        let mut paths = self.scan_worktree_files(&ignore)?;
 
-        for (path, entry) in &index.entries {
-            let old_bytes = self.store.read_blob(&entry.blob)?;
-            let disk_path = rel_to_os_path(&self.root, path);
-            let new_bytes = if disk_path.is_file() {
-                fs::read(&disk_path)?
-            } else {
-                Vec::new()
-            };
-            if old_bytes != new_bytes {
-                out.push_str(&format_unified_diff(path, &old_bytes, &new_bytes));
-            }
-        }
-
-        Ok(out)
-    }
-
-    /// Returns unified diff between `HEAD` tree and staging index.
-    pub fn diff_staged(&self) -> SdResult<String> {
         let head_commit = self.resolve_head_commit()?;
         let head_tree = self.load_tree_for_commit(head_commit.as_ref())?;
-        let index = self.load_index()?;
-        let diff = diff_trees(&head_tree, &index.to_tree());
-
-        enum Change<'a> {
-            Added(&'a TreeEntry),
-            Modified(&'a TreeEntry, &'a TreeEntry),
-            Deleted(&'a TreeEntry),
+        let mut head_exec: HashMap<String, bool> = HashMap::with_capacity(head_tree.entries.len());
+        for entry in head_tree.entries {
+            if !is_implicit_sd_or_git(&entry.path)
+                && rel_to_os_path(&self.root, &entry.path).is_file()
+            {
+                paths.insert(entry.path.clone());
+            }
+            head_exec.insert(entry.path, entry.executable);
         }
 
-        let mut by_path: BTreeMap<&str, Change<'_>> = BTreeMap::new();
-        for e in &diff.added {
-            by_path.insert(&e.path, Change::Added(e));
+        let all_paths: Vec<String> = paths.into_iter().collect();
+        for rel in &all_paths {
+            validate_platform_path(rel)?;
         }
-        for (old_e, new_e) in &diff.modified {
-            by_path.insert(&new_e.path, Change::Modified(old_e, new_e));
-        }
-        for e in &diff.deleted {
-            by_path.insert(&e.path, Change::Deleted(e));
+        if let Some((a, b)) = detect_case_collisions(&all_paths).into_iter().next() {
+            return Err(SdError::PathCollision { paths: vec![a, b] });
         }
 
-        let mut out = String::new();
-        for (path, change) in by_path {
-            let (old_bytes, new_bytes) = match change {
-                Change::Added(new_e) => (Vec::new(), self.store.read_blob(&new_e.blob)?),
-                Change::Modified(old_e, new_e) => (
-                    self.store.read_blob(&old_e.blob)?,
-                    self.store.read_blob(&new_e.blob)?,
-                ),
-                Change::Deleted(old_e) => (self.store.read_blob(&old_e.blob)?, Vec::new()),
-            };
-            out.push_str(&format_unified_diff(path, &old_bytes, &new_bytes));
+        let mut entries = Vec::with_capacity(all_paths.len());
+        for rel in all_paths {
+            let disk_path = rel_to_os_path(&self.root, &rel);
+            let bytes = fs::read(&disk_path)?;
+            let existing_exec = head_exec.get(&rel).copied().unwrap_or(false);
+            let executable = is_file_executable(&disk_path, existing_exec);
+            let meta = self.store.write_blob(&bytes)?;
+            entries.push(TreeEntry {
+                path: rel,
+                blob: meta.oid,
+                md5: meta.md5,
+                size: meta.size,
+                executable,
+            });
         }
 
-        Ok(out)
+        Ok(Tree::new(entries))
     }
 
-    /// Creates a commit from the current staging index and advances `HEAD`.
-    pub fn commit(
+    /// Creates a commit pointing to `tree_oid` and advances `HEAD`.
+    pub(crate) fn commit_with_tree(
         &self,
         message: &str,
+        tree_oid: ObjectId,
         parents_override: Option<Vec<ObjectId>>,
     ) -> SdResult<ObjectId> {
         let conflicts = self.read_conflict_paths()?;
@@ -633,11 +532,9 @@ impl LocalRepo {
         if message.trim().is_empty() {
             return Err(SdError::Other("commit message must not be empty".into()));
         }
+        tree_oid.validate()?;
 
         let config = self.load_config()?;
-        let index = self.load_index()?;
-        let tree = index.to_tree();
-        let tree_oid = self.store.write_tree(&tree)?;
 
         let parents = match parents_override {
             Some(p) => {
@@ -833,7 +730,7 @@ impl LocalRepo {
         Ok(best)
     }
 
-    /// Safely materializes `target_tree` onto the working tree and index, aborting with
+    /// Safely materializes `target_tree` onto the working tree, aborting with
     /// `SdError::DirtyWorktree` before modifying disk if any touched path has uncommitted edits.
     pub fn materialize_tree(&self, target_tree: &Tree, base_tree: Option<&Tree>) -> SdResult<()> {
         let target_paths: Vec<String> = target_tree
@@ -855,7 +752,6 @@ impl LocalRepo {
             return Ok(());
         }
 
-        let mut index = self.load_index()?;
         let base_map: HashMap<&str, &TreeEntry> =
             base.entries.iter().map(|e| (e.path.as_str(), e)).collect();
 
@@ -874,11 +770,9 @@ impl LocalRepo {
         let mut dirty_paths = Vec::new();
         for (&path, &target_opt) in &touched {
             let base_opt = base_map.get(path).copied();
-            let idx_opt = index.entries.get(path);
             if self.is_path_dirty_for_transition(
                 path,
                 base_opt,
-                idx_opt,
                 target_opt.is_some(),
                 &deleted_paths,
             )? {
@@ -890,7 +784,7 @@ impl LocalRepo {
             return Err(SdError::DirtyWorktree { paths: dirty_paths });
         }
 
-        // Pre-read all blobs before mutating disk or index.
+        // Pre-read all blobs before mutating disk.
         let mut blobs: HashMap<ObjectId, Vec<u8>> = HashMap::new();
         for entry in diff
             .added
@@ -908,7 +802,6 @@ impl LocalRepo {
                 fs::remove_file(&disk_path)?;
                 prune_empty_parents(&disk_path, &self.root);
             }
-            index.entries.remove(&entry.path);
         }
 
         for entry in diff
@@ -923,102 +816,8 @@ impl LocalRepo {
             let bytes = &blobs[&entry.blob];
             fs::write(&disk_path, bytes)?;
             set_file_executable(&disk_path, entry.executable)?;
-            index.entries.insert(
-                entry.path.clone(),
-                IndexEntry {
-                    path: entry.path.clone(),
-                    blob: entry.blob.clone(),
-                    md5: entry.md5.clone(),
-                    size: entry.size,
-                    executable: entry.executable,
-                },
-            );
         }
 
-        self.save_index(&index)?;
-        Ok(())
-    }
-
-    fn sync_scanned_entries(
-        &self,
-        scanned: &BTreeSet<String>,
-        dir_prefix: Option<&str>,
-        index: &mut Index,
-        resolved_paths: &mut HashSet<String>,
-    ) -> SdResult<()> {
-        for rel in scanned {
-            self.stage_single_file(rel, index)?;
-            resolved_paths.insert(rel.clone());
-        }
-
-        let tracked_not_scanned: Vec<String> = index
-            .entries
-            .keys()
-            .filter(|k| {
-                let in_scope = dir_prefix.is_none_or(|p| k.starts_with(p));
-                in_scope && !scanned.contains(*k)
-            })
-            .cloned()
-            .collect();
-
-        for rel in tracked_not_scanned {
-            if !is_implicit_sd_or_git(&rel) && rel_to_os_path(&self.root, &rel).is_file() {
-                self.stage_single_file(&rel, index)?;
-            } else {
-                index.entries.remove(&rel);
-            }
-            resolved_paths.insert(rel);
-        }
-
-        Ok(())
-    }
-
-    fn resolve_conflicts_in_scope(
-        &self,
-        scanned: &BTreeSet<String>,
-        dir_prefix: Option<&str>,
-        exact_rel: Option<&str>,
-        conflict_paths: &HashSet<String>,
-        index: &mut Index,
-        resolved_paths: &mut HashSet<String>,
-    ) -> SdResult<()> {
-        for c in conflict_paths {
-            let in_scope = match dir_prefix {
-                None => true,
-                Some(prefix) => c.starts_with(prefix) || exact_rel == Some(c.as_str()),
-            };
-            if !in_scope {
-                continue;
-            }
-            if !scanned.contains(c) && rel_to_os_path(&self.root, c).is_file() {
-                self.stage_single_file(c, index)?;
-            }
-            resolved_paths.insert(c.clone());
-        }
-        Ok(())
-    }
-
-    fn stage_single_file(&self, rel: &str, index: &mut Index) -> SdResult<()> {
-        validate_platform_path(rel)?;
-        let disk_path = rel_to_os_path(&self.root, rel);
-        let bytes = fs::read(&disk_path)?;
-        let existing_exec = index
-            .entries
-            .get(rel)
-            .map(|e| e.executable)
-            .unwrap_or(false);
-        let executable = is_file_executable(&disk_path, existing_exec);
-        let meta = self.store.write_blob(&bytes)?;
-        index.entries.insert(
-            rel.to_string(),
-            IndexEntry {
-                path: rel.to_string(),
-                blob: meta.oid,
-                md5: meta.md5,
-                size: meta.size,
-                executable,
-            },
-        );
         Ok(())
     }
 
@@ -1057,48 +856,36 @@ impl LocalRepo {
     }
 
     fn scan_worktree_files(&self, ignore: &IgnoreMatcher) -> SdResult<BTreeSet<String>> {
-        let mut out = BTreeMap::new();
-        scan_dir_files(&self.root, "", ignore, &mut out)?;
-        Ok(out.into_keys().collect())
+        let mut out = BTreeSet::new();
+        scan_dir_files(&self.root, "", Some(ignore), &mut out)?;
+        Ok(out)
     }
 
     pub(crate) fn is_path_dirty_for_transition(
         &self,
         path: &str,
         base_opt: Option<&TreeEntry>,
-        idx_opt: Option<&IndexEntry>,
         will_write_to_disk: bool,
         deleted_paths: &HashSet<&str>,
     ) -> SdResult<bool> {
-        let staged_dirty = match (base_opt, idx_opt) {
-            (Some(b), Some(i)) => b.blob != i.blob || b.executable != i.executable,
-            (Some(_), None) | (None, Some(_)) => true,
-            (None, None) => false,
-        };
-        if staged_dirty {
-            return Ok(true);
-        }
-
         let disk_path = rel_to_os_path(&self.root, path);
-        let worktree_dirty = match idx_opt {
-            Some(i) => {
+        match base_opt {
+            Some(base) => {
                 if !disk_path.is_file() {
-                    true
-                } else {
-                    let bytes = fs::read(&disk_path)?;
-                    let exec = is_file_executable(&disk_path, i.executable);
-                    bytes.len() as u64 != i.size
-                        || sha256_id(&bytes) != i.blob
-                        || exec != i.executable
+                    return Ok(true);
                 }
+                let meta = fs::metadata(&disk_path)?;
+                let exec = meta_is_executable(&meta, base.executable);
+                if meta.len() != base.size || exec != base.executable {
+                    return Ok(true);
+                }
+                let bytes = fs::read(&disk_path)?;
+                Ok(sha256_id(&bytes) != base.blob)
             }
-            None => {
-                will_write_to_disk
-                    && (has_blocking_disk_entry(&self.root, path, deleted_paths)?
-                        || has_blocking_file_ancestor(&self.root, path, deleted_paths))
-            }
-        };
-        Ok(worktree_dirty)
+            None => Ok(will_write_to_disk
+                && (has_blocking_disk_entry(&self.root, path, deleted_paths)?
+                    || has_blocking_file_ancestor(&self.root, path, deleted_paths))),
+        }
     }
 
     pub(crate) fn advance_head(&self, commit_oid: &ObjectId) -> SdResult<()> {
@@ -1237,8 +1024,8 @@ impl LocalRepo {
 fn scan_dir_files(
     dir: &Path,
     prefix: &str,
-    ignore: &IgnoreMatcher,
-    out: &mut BTreeMap<String, PathBuf>,
+    ignore: Option<&IgnoreMatcher>,
+    out: &mut BTreeSet<String>,
 ) -> SdResult<()> {
     let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.file_name());
@@ -1259,14 +1046,20 @@ fn scan_dir_files(
             format!("{prefix}/{name}")
         };
         let is_dir = file_type.is_dir();
-        if ignore.is_ignored(&rel, is_dir) {
+        let excluded = match ignore {
+            Some(matcher) => matcher.is_ignored(&rel, is_dir),
+            None => is_implicit_sd_or_git(&rel),
+        };
+        if excluded {
             continue;
         }
         if is_dir {
             scan_dir_files(&entry.path(), &rel, ignore, out)?;
         } else {
-            validate_platform_path(&rel)?;
-            out.insert(rel, entry.path());
+            if ignore.is_some() {
+                validate_platform_path(&rel)?;
+            }
+            out.insert(rel);
         }
     }
 
@@ -1328,7 +1121,14 @@ fn has_blocking_disk_entry(
 ) -> SdResult<bool> {
     let disk_path = rel_to_os_path(root, rel_posix);
     match fs::symlink_metadata(&disk_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
         Err(e) => Err(e.into()),
         Ok(meta) => {
             if meta.is_dir() {
@@ -1421,13 +1221,25 @@ pub(crate) fn atomic_write(target: &Path, bytes: &[u8]) -> SdResult<()> {
     Ok(())
 }
 
-fn is_file_executable(path: &Path, existing_hint: bool) -> bool {
+fn meta_is_executable(meta: &fs::Metadata, existing_hint: bool) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = existing_hint;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        existing_hint
+    }
+}
+
+fn is_file_executable(path: &Path, existing_hint: bool) -> bool {
+    #[cfg(unix)]
+    {
         fs::metadata(path)
-            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .map(|m| meta_is_executable(&m, existing_hint))
             .unwrap_or(false)
     }
     #[cfg(not(unix))]
@@ -1477,7 +1289,7 @@ fn default_author_email() -> String {
 mod tests {
     use super::*;
     use crate::core::diff::diff_trees;
-    use crate::core::object::{md5_hex, sha256_id};
+    use crate::core::object::sha256_id;
     use crate::error::SdError;
     use tempfile::TempDir;
 
@@ -1493,10 +1305,9 @@ mod tests {
         let reopened = LocalRepo::open(&sub).unwrap();
         assert_eq!(reopened.root(), root);
 
-        // Write a.txt and stage it
+        // Write a.txt and commit it
         fs::write(root.join("a.txt"), "hello\n").unwrap();
-        repo.stage_paths(&[Path::new("a.txt")]).unwrap();
-        let c1 = repo.commit("initial commit", None).unwrap();
+        let c1 = repo.commit_all("initial commit").unwrap();
 
         // Create branch feat and checkout
         repo.create_branch("feat", None).unwrap();
@@ -1506,8 +1317,7 @@ mod tests {
         // Modify a.txt and add b.txt -> commit c2
         fs::write(root.join("a.txt"), "hello world\n").unwrap();
         fs::write(root.join("b.txt"), "branch file\n").unwrap();
-        repo.stage_paths(&[Path::new(".")]).unwrap();
-        let c2 = repo.commit("feat changes", None).unwrap();
+        let c2 = repo.commit_all("feat changes").unwrap();
 
         // Checkout main -> add c.txt -> commit c3
         repo.checkout("main", false).unwrap();
@@ -1515,8 +1325,7 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "hello\n");
 
         fs::write(root.join("c.txt"), "main file\n").unwrap();
-        repo.stage_paths(&[Path::new("c.txt")]).unwrap();
-        let c3 = repo.commit("main changes", None).unwrap();
+        let c3 = repo.commit_all("main changes").unwrap();
 
         assert_eq!(repo.find_lca(&c2, &c3).unwrap(), Some(c1.clone()));
 
@@ -1565,13 +1374,11 @@ mod tests {
         let repo = LocalRepo::init(root, "main").unwrap();
 
         fs::write(root.join("a.txt"), "v1\n").unwrap();
-        repo.stage_paths(&[Path::new("a.txt")]).unwrap();
-        repo.commit("c1", None).unwrap();
+        repo.commit_all("c1").unwrap();
 
         repo.checkout("feat", true).unwrap();
         fs::write(root.join("a.txt"), "v2\n").unwrap();
-        repo.stage_paths(&[Path::new("a.txt")]).unwrap();
-        repo.commit("c2", None).unwrap();
+        repo.commit_all("c2").unwrap();
 
         repo.checkout("main", false).unwrap();
         fs::write(root.join("a.txt"), "dirty\n").unwrap();
@@ -1585,20 +1392,18 @@ mod tests {
     }
 
     #[test]
-    fn checkout_preserves_unrelated_dirty_file_and_aborts_on_staged_conflict() {
+    fn checkout_preserves_unrelated_dirty_file_and_aborts_on_dirty_conflict() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
         let repo = LocalRepo::init(root, "main").unwrap();
 
         fs::write(root.join("a.txt"), "v1\n").unwrap();
         fs::write(root.join("shared.txt"), "same\n").unwrap();
-        repo.stage_paths(&[Path::new(".")]).unwrap();
-        repo.commit("c1", None).unwrap();
+        repo.commit_all("c1").unwrap();
 
         repo.checkout("feat", true).unwrap();
         fs::write(root.join("a.txt"), "v2\n").unwrap();
-        repo.stage_paths(&[Path::new("a.txt")]).unwrap();
-        repo.commit("c2", None).unwrap();
+        repo.commit_all("c2").unwrap();
 
         repo.checkout("main", false).unwrap();
         // Dirty unrelated file shared.txt (identical in main & feat) -> checkout succeeds and preserves edit
@@ -1610,16 +1415,15 @@ mod tests {
             "local-edit\n"
         );
 
-        // Staged edit on a.txt conflicts with main -> checkout aborts cleanly
-        fs::write(root.join("a.txt"), "staged-v3\n").unwrap();
-        repo.stage_paths(&[Path::new("a.txt")]).unwrap();
+        // Dirty edit on a.txt conflicts with main -> checkout aborts cleanly
+        fs::write(root.join("a.txt"), "dirty-v3\n").unwrap();
         let err = repo.checkout("main", false).unwrap_err();
         assert!(matches!(err, SdError::DirtyWorktree { .. }));
         assert_eq!(repo.head().unwrap(), HeadState::Branch("feat".into()));
     }
 
     #[test]
-    fn stage_respects_sdignore_platform_validation_and_case_collisions() {
+    fn snapshot_worktree_respects_sdignore_platform_validation_and_case_collisions() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
         let repo = LocalRepo::init(root, "main").unwrap();
@@ -1630,65 +1434,56 @@ mod tests {
         fs::write(root.join("build").join("out.bin"), "ignored").unwrap();
         fs::write(root.join("src.txt"), "tracked\n").unwrap();
 
-        repo.stage_paths(&[Path::new(".")]).unwrap();
-        let idx = repo.load_index().unwrap();
-        assert!(idx.entries.contains_key("src.txt"));
-        assert!(idx.entries.contains_key(".sdignore"));
-        assert!(!idx.entries.contains_key("debug.log"));
-        assert!(!idx.entries.contains_key("build/out.bin"));
+        let tree = repo.snapshot_worktree().unwrap();
+        let paths: BTreeSet<_> = tree.entries.iter().map(|e| e.path.as_str()).collect();
+        assert!(paths.contains("src.txt"));
+        assert!(paths.contains(".sdignore"));
+        assert!(!paths.contains("debug.log"));
+        assert!(!paths.contains("build/out.bin"));
 
         // Invalid path rejected
-        let err = repo.stage_paths(&[Path::new("CON.txt")]).unwrap_err();
+        let err = repo.remove_paths(&[Path::new("CON.txt")]).unwrap_err();
         assert!(matches!(err, SdError::InvalidPath { .. }));
+        #[cfg(unix)]
+        {
+            fs::write(root.join("CON.txt"), "bad").unwrap();
+            let err = repo.snapshot_worktree().unwrap_err();
+            assert!(matches!(err, SdError::InvalidPath { .. }));
+            fs::remove_file(root.join("CON.txt")).unwrap();
 
-        // Case-insensitive collision with existing index entry rejected
-        let mut idx = repo.load_index().unwrap();
-        idx.entries.insert(
-            "Readme.md".into(),
-            IndexEntry {
-                path: "Readme.md".into(),
-                blob: sha256_id(b"hi"),
-                md5: md5_hex(b"hi"),
-                size: 2,
-                executable: false,
-            },
-        );
-        repo.save_index(&idx).unwrap();
-        fs::write(root.join("readme.md"), "collision").unwrap();
-        let err = repo.stage_paths(&[Path::new("readme.md")]).unwrap_err();
-        assert!(matches!(err, SdError::PathCollision { .. }));
+            // Case-insensitive collision on disk rejected
+            fs::write(root.join("Readme.md"), "hi").unwrap();
+            fs::write(root.join("readme.md"), "collision").unwrap();
+            let err = repo.snapshot_worktree().unwrap_err();
+            assert!(matches!(err, SdError::PathCollision { .. }));
+        }
     }
 
     #[test]
-    fn status_diff_rm_and_merge_conflict_guard_work_end_to_end() {
+    fn status_rm_and_merge_conflict_guard_work_end_to_end() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
         let repo = LocalRepo::init(root, "main").unwrap();
 
         fs::write(root.join("a.txt"), "line1\n").unwrap();
         fs::write(root.join("b.txt"), "keep\n").unwrap();
-        repo.stage_paths(&[Path::new(".")]).unwrap();
-        let c1 = repo.commit("c1", None).unwrap();
-
-        // Staged diff + worktree diff
-        fs::write(root.join("a.txt"), "line1\nline2\n").unwrap();
-        assert!(repo.diff_worktree().unwrap().contains("+line2"));
-        repo.stage_paths(&[Path::new("a.txt")]).unwrap();
-        assert!(repo.diff_staged().unwrap().contains("+line2"));
+        let c1 = repo.commit_all("c1").unwrap();
 
         fs::write(root.join("untracked.txt"), "u").unwrap();
-        fs::write(root.join("a.txt"), "line1\nline2\nline3\n").unwrap();
+        fs::write(root.join("a.txt"), "line1\nline2\n").unwrap();
         let st = repo.status().unwrap();
         assert_eq!(st.branch.as_deref(), Some("main"));
         assert_eq!(st.head_commit, Some(c1.clone()));
-        assert_eq!(st.staged.modified.len(), 1);
-        assert_eq!(st.unstaged_modified, vec!["a.txt"]);
-        assert_eq!(st.untracked, vec!["untracked.txt"]);
+        assert_eq!(st.changes.modified, vec!["a.txt"]);
+        assert_eq!(st.changes.added, vec!["untracked.txt"]);
+        assert!(st.changes.deleted.is_empty());
 
-        // remove_paths cached vs disk
-        repo.remove_paths(&[Path::new("b.txt")], true).unwrap();
-        assert!(root.join("b.txt").exists());
-        assert!(!repo.load_index().unwrap().entries.contains_key("b.txt"));
+        // remove_paths deletes from disk and rejects "." or unknown paths
+        assert!(repo.remove_paths(&[Path::new(".")]).is_err());
+        assert!(repo.remove_paths(&[Path::new("missing.txt")]).is_err());
+        repo.remove_paths(&[Path::new("b.txt")]).unwrap();
+        assert!(!root.join("b.txt").exists());
+        assert_eq!(repo.status().unwrap().changes.deleted, vec!["b.txt"]);
 
         // Merge conflict guard & MERGE_HEAD completion
         fs::write(
@@ -1698,17 +1493,20 @@ mod tests {
         .unwrap();
         fs::write(repo.sd_dir().join("MERGE_HEAD"), format!("{c1}\n")).unwrap();
         assert_eq!(repo.status().unwrap().conflicts, vec!["a.txt"]);
+        assert!(repo.status().unwrap().in_merge);
         assert!(matches!(
-            repo.commit("blocked", None),
+            repo.commit_all("blocked"),
             Err(SdError::MergeConflicts(_))
         ));
 
-        repo.stage_paths(&[Path::new("a.txt")]).unwrap();
+        repo.resolve_conflicts(&[Path::new("a.txt")]).unwrap();
         assert!(repo.status().unwrap().conflicts.is_empty());
-        let merge_cid = repo.commit("resolved merge", None).unwrap();
+        assert!(repo.status().unwrap().in_merge);
+        let merge_cid = repo.commit_all("resolved merge").unwrap();
         let merge_commit = repo.store().read_commit(&merge_cid).unwrap();
         assert_eq!(merge_commit.parents, vec![c1]);
         assert!(!repo.sd_dir().join("MERGE_HEAD").exists());
+        assert!(!repo.status().unwrap().in_merge);
     }
 
     #[test]
@@ -1718,28 +1516,37 @@ mod tests {
         let repo = LocalRepo::init(root, "main").unwrap();
 
         fs::write(root.join("f.txt"), "1").unwrap();
-        repo.stage_paths(&[Path::new("f.txt")]).unwrap();
-        let c1 = repo.commit("c1", None).unwrap();
+        let c1 = repo.commit_all("c1").unwrap();
 
         fs::write(root.join("f.txt"), "2").unwrap();
-        repo.stage_paths(&[Path::new("f.txt")]).unwrap();
-        let c2 = repo.commit("c2", None).unwrap();
+        let c2 = repo.commit_all("c2").unwrap();
 
         // Create branch at c1 and merge c2 into c4 (so c4 has parents [c1, c2])
         repo.create_branch("side", Some(&c1)).unwrap();
         repo.checkout("side", false).unwrap();
-        let c4 = repo.commit("merge c2 into side", Some(vec![c1, c2.clone()])).unwrap();
+        let tree_c4 = repo
+            .store()
+            .write_tree(&repo.snapshot_worktree().unwrap())
+            .unwrap();
+        let c4 = repo
+            .commit_with_tree("merge c2 into side", tree_c4.clone(), Some(vec![c1, c2.clone()]))
+            .unwrap();
 
         repo.checkout("main", false).unwrap();
         fs::write(root.join("f.txt"), "3").unwrap();
-        repo.stage_paths(&[Path::new("f.txt")]).unwrap();
-        let c3 = repo.commit("c3", None).unwrap();
+        let c3 = repo.commit_all("c3").unwrap();
 
         // LCA of c3 (c3 -> c2 -> c1) and c4 (c4 -> [c1, c2]) must be c2, not c1
         assert_eq!(repo.find_lca(&c3, &c4).unwrap(), Some(c2));
 
         // Unrelated root commit
-        let orphan = repo.commit("orphan", Some(vec![])).unwrap();
+        let orphan_tree = repo
+            .store()
+            .write_tree(&repo.snapshot_worktree().unwrap())
+            .unwrap();
+        let orphan = repo
+            .commit_with_tree("orphan", orphan_tree, Some(vec![]))
+            .unwrap();
         assert_eq!(repo.find_lca(&c3, &orphan).unwrap(), None);
     }
 
@@ -1750,8 +1557,7 @@ mod tests {
         let repo = LocalRepo::init(root, "main").unwrap();
 
         fs::write(root.join("f.txt"), "v1").unwrap();
-        repo.stage_paths(&[Path::new("f.txt")]).unwrap();
-        let c1 = repo.commit("c1", None).unwrap();
+        let c1 = repo.commit_all("c1").unwrap();
 
         repo.create_branch("feat/sub", None).unwrap();
         assert!(repo.delete_branch("main").is_err());
@@ -1791,11 +1597,17 @@ mod tests {
             fs::read_to_string(root.join("dir").join("sub.txt")).unwrap(),
             "hello nested"
         );
-        assert!(repo.load_index().unwrap().entries.contains_key("dir/sub.txt"));
+        assert!(repo
+            .status()
+            .unwrap()
+            .changes
+            .added
+            .iter()
+            .any(|p| p == "dir/sub.txt"));
     }
 
     #[test]
-    fn stage_paths_keeps_already_tracked_files_even_when_newly_ignored() {
+    fn snapshot_worktree_keeps_already_tracked_files_and_drops_deleted_ones() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
         let repo = LocalRepo::init(root, "main").unwrap();
@@ -1804,8 +1616,7 @@ mod tests {
         fs::write(root.join("keep.log"), "v1\n").unwrap();
         fs::write(root.join("sub").join("nested.log"), "nested-v1\n").unwrap();
         fs::write(root.join("gone.txt"), "will-delete\n").unwrap();
-        repo.stage_paths(&[Path::new(".")]).unwrap();
-        repo.commit("initial", None).unwrap();
+        repo.commit_all("initial").unwrap();
 
         // Now ignore *.log, modify tracked .log files, add an untracked .log, and delete gone.txt
         fs::write(root.join(".sdignore"), "*.log\n").unwrap();
@@ -1814,22 +1625,19 @@ mod tests {
         fs::write(root.join("untracked.log"), "should-ignore\n").unwrap();
         fs::remove_file(root.join("gone.txt")).unwrap();
 
-        // Staging "." must preserve/update already-tracked .log files, ignore untracked.log, and drop deleted gone.txt
-        repo.stage_paths(&[Path::new(".")]).unwrap();
-        let idx = repo.load_index().unwrap();
-        assert!(idx.entries.contains_key("keep.log"));
-        assert!(idx.entries.contains_key("sub/nested.log"));
-        assert_eq!(idx.entries["keep.log"].blob, sha256_id(b"v2\n"));
-        assert_eq!(idx.entries["sub/nested.log"].blob, sha256_id(b"nested-v2\n"));
-        assert!(!idx.entries.contains_key("untracked.log"));
-        assert!(!idx.entries.contains_key("gone.txt"));
-
-        // Staging "sub" directly must also keep sub/nested.log
-        fs::write(root.join("sub").join("nested.log"), "nested-v3\n").unwrap();
-        repo.stage_paths(&[Path::new("sub")]).unwrap();
-        let idx2 = repo.load_index().unwrap();
-        assert!(idx2.entries.contains_key("sub/nested.log"));
-        assert_eq!(idx2.entries["sub/nested.log"].blob, sha256_id(b"nested-v3\n"));
+        let tree = repo.snapshot_worktree().unwrap();
+        let by_path: BTreeMap<_, _> = tree
+            .entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.blob.clone()))
+            .collect();
+        assert_eq!(by_path.get("keep.log"), Some(&sha256_id(b"v2\n")));
+        assert_eq!(
+            by_path.get("sub/nested.log"),
+            Some(&sha256_id(b"nested-v2\n"))
+        );
+        assert!(!by_path.contains_key("untracked.log"));
+        assert!(!by_path.contains_key("gone.txt"));
     }
 
     #[test]
@@ -1853,7 +1661,133 @@ mod tests {
             "z.txt".to_string(),
         ];
         for _ in 0..5 {
-            assert_eq!(repo.status().unwrap().untracked, expected);
+            assert_eq!(repo.status().unwrap().changes.added, expected);
         }
+    }
+
+    #[test]
+    fn status_single_pass_and_stale_index_ignored() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = LocalRepo::init(root, "main").unwrap();
+        assert!(!repo.sd_dir().join("index.json").exists());
+
+        fs::write(root.join("a.txt"), "v1\n").unwrap();
+        fs::write(root.join("del.txt"), "gone\n").unwrap();
+        let c1 = repo.commit_all("init").unwrap();
+
+        // Write a stale/garbage .sd/index.json containing an extra entry and invalid data
+        fs::write(
+            repo.sd_dir().join("index.json"),
+            r#"{"entries":{"ghost.txt":{"path":"ghost.txt","blob":"0000000000000000000000000000000000000000000000000000000000000000","md5":"00","size":999,"executable":false}}}"#,
+        )
+        .unwrap();
+
+        let reopened = LocalRepo::open(root).unwrap();
+        fs::write(root.join("a.txt"), "v2\n").unwrap();
+        fs::remove_file(root.join("del.txt")).unwrap();
+        fs::write(root.join("new.txt"), "added\n").unwrap();
+
+        let st: WorktreeStatus = reopened.status().unwrap();
+        assert_eq!(st.branch.as_deref(), Some("main"));
+        assert_eq!(st.head_commit, Some(c1));
+        assert_eq!(
+            st.changes,
+            crate::core::draft::WorktreeChanges {
+                added: vec!["new.txt".into()],
+                modified: vec!["a.txt".into()],
+                deleted: vec!["del.txt".into()],
+            }
+        );
+        assert!(st.conflicts.is_empty());
+        assert!(!st.in_merge);
+    }
+
+    #[test] // Review Focus #1
+    fn tracked_file_newly_ignored_stays_tracked_in_status_and_commit_all() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = LocalRepo::init(root, "main").unwrap();
+
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("keep.log"), "v1\n").unwrap();
+        fs::write(root.join("sub").join("nested.log"), "n1\n").unwrap();
+        repo.commit_all("c1").unwrap();
+
+        fs::write(root.join(".sdignore"), "*.log\n").unwrap();
+        fs::write(root.join("keep.log"), "v2\n").unwrap();
+        fs::write(root.join("sub").join("nested.log"), "n2\n").unwrap();
+        fs::write(root.join("ignored.log"), "untracked-ignored\n").unwrap();
+
+        let st = repo.status().unwrap();
+        assert_eq!(
+            st.changes.modified,
+            vec!["keep.log".to_string(), "sub/nested.log".to_string()]
+        );
+        assert_eq!(st.changes.added, vec![".sdignore".to_string()]);
+        assert!(!st.changes.added.iter().any(|p| p == "ignored.log"));
+
+        let c2 = repo.commit_all("update").unwrap();
+        let tree = repo
+            .store()
+            .read_tree(&repo.store().read_commit(&c2).unwrap().tree)
+            .unwrap();
+        let by_path: BTreeMap<_, _> = tree
+            .entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.blob.clone()))
+            .collect();
+        assert_eq!(by_path.get("keep.log"), Some(&sha256_id(b"v2\n")));
+        assert_eq!(by_path.get("sub/nested.log"), Some(&sha256_id(b"n2\n")));
+        assert!(!by_path.contains_key("ignored.log"));
+        assert!(repo.status().unwrap().changes.is_empty());
+    }
+
+    #[test]
+    fn resolve_conflicts_clears_matching_and_errors_on_unknown() {
+        use crate::core::merge::{merge_commit, MergeOutcome};
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = LocalRepo::init(root, "main").unwrap();
+
+        fs::write(root.join("f.txt"), "a\nb\nc\n").unwrap();
+        fs::write(root.join("bin.dat"), b"\x00\x01").unwrap();
+        repo.commit_all("base").unwrap();
+
+        repo.checkout("remote", true).unwrap();
+        fs::write(root.join("f.txt"), "a\nR\nc\n").unwrap();
+        fs::write(root.join("bin.dat"), b"\x00\x09").unwrap();
+        let c_remote = repo.commit_all("remote").unwrap();
+
+        repo.checkout("main", false).unwrap();
+        fs::write(root.join("f.txt"), "a\nL\nc\n").unwrap();
+        fs::write(root.join("bin.dat"), b"\x00\x05").unwrap();
+        repo.commit_all("local").unwrap();
+
+        let outcome = merge_commit(&repo, &c_remote, false, None).unwrap();
+        assert!(matches!(outcome, MergeOutcome::Conflicted(ref c) if c.len() == 2));
+        assert!(root.join("bin.dat.remote-conflict").is_file());
+
+        assert!(repo
+            .resolve_conflicts(&[Path::new("nonexistent.txt")])
+            .is_err());
+
+        fs::write(root.join("f.txt"), "a\nresolved\nc\n").unwrap();
+        repo.resolve_conflicts(&[Path::new("f.txt")]).unwrap();
+        let st1 = repo.status().unwrap();
+        assert_eq!(st1.conflicts, vec!["bin.dat".to_string()]);
+        assert!(st1.in_merge);
+        assert!(root.join("bin.dat.remote-conflict").is_file());
+
+        repo.resolve_conflicts(&[Path::new("bin.dat")]).unwrap();
+        let st2 = repo.status().unwrap();
+        assert!(st2.conflicts.is_empty());
+        assert!(st2.in_merge);
+        assert!(root.join("bin.dat.remote-conflict").is_file());
+
+        fs::remove_file(root.join("bin.dat.remote-conflict")).unwrap();
+        repo.commit_all("resolved merge").unwrap();
+        assert!(!repo.status().unwrap().in_merge);
     }
 }

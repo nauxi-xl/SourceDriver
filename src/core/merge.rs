@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::object::{Author, Commit, CommitSource, ObjectId, Tree, TreeEntry};
 use crate::core::path::{detect_case_collisions, validate_platform_path};
 use crate::core::repo::{
-    prune_empty_parents, rel_to_os_path, set_file_executable, IndexEntry, LocalRepo,
+    prune_empty_parents, rel_to_os_path, set_file_executable, LocalRepo,
 };
 use crate::error::{SdError, SdResult};
 
@@ -134,18 +134,15 @@ enum PathAction {
     ConflictText {
         path: String,
         bytes: Vec<u8>,
-        local_entry: TreeEntry,
         executable: bool,
     },
     ConflictBinary {
         path: String,
-        local_entry: TreeEntry,
         remote_bytes: Vec<u8>,
         sidecar_path: String,
     },
     ConflictModifyDeleteKeepLocal {
         path: String,
-        local_entry: TreeEntry,
     },
     ConflictModifyDeleteRemoteSidecar {
         path: String,
@@ -251,7 +248,6 @@ fn plan_single_path(
             } else {
                 Ok(PathAction::ConflictModifyDeleteKeepLocal {
                     path: path.to_string(),
-                    local_entry: l.clone(),
                 })
             }
         }
@@ -309,10 +305,6 @@ fn resolve_diverged_content(
     if is_binary(&base_bytes) || is_binary(&local_bytes) || is_binary(&remote_bytes) {
         return Ok(PathAction::ConflictBinary {
             path: path.to_string(),
-            local_entry: TreeEntry {
-                executable,
-                ..local.clone()
-            },
             remote_bytes,
             sidecar_path: sidecar_path_for(path),
         });
@@ -327,10 +319,6 @@ fn resolve_diverged_content(
         Ok(PathAction::ConflictText {
             path: path.to_string(),
             bytes: merged.into_bytes(),
-            local_entry: TreeEntry {
-                executable,
-                ..local.clone()
-            },
             executable,
         })
     } else {
@@ -382,7 +370,6 @@ fn ensure_worktree_clean_for_plan(
     local_tree: &Tree,
     actions: &[PathAction],
 ) -> SdResult<()> {
-    let index = repo.load_index()?;
     let local_map: HashMap<&str, &TreeEntry> =
         local_tree.entries.iter().map(|e| (e.path.as_str(), e)).collect();
     let deleted_paths: HashSet<&str> = actions
@@ -398,7 +385,7 @@ fn ensure_worktree_clean_for_plan(
         let targets: [Option<(&str, bool)>; 2] = match action {
             PathAction::KeepLocal(_) | PathAction::KeepDeleted => [None, None],
             PathAction::DeleteLocal(p)
-            | PathAction::ConflictModifyDeleteKeepLocal { path: p, .. } => {
+            | PathAction::ConflictModifyDeleteKeepLocal { path: p } => {
                 [Some((p.as_str(), false)), None]
             }
             PathAction::WriteExisting(e) => [Some((e.path.as_str(), true)), None],
@@ -419,7 +406,6 @@ fn ensure_worktree_clean_for_plan(
             if repo.is_path_dirty_for_transition(
                 p,
                 local_map.get(p).copied(),
-                index.entries.get(p),
                 will_write,
                 &deleted_paths,
             )? {
@@ -501,7 +487,6 @@ fn apply_conflicted_merge(
     target_commit: &ObjectId,
     actions: Vec<PathAction>,
 ) -> SdResult<MergeOutcome> {
-    let mut index = repo.load_index()?;
     let mut writes: Vec<(String, Vec<u8>, bool)> = Vec::new();
     let mut deletes: Vec<String> = Vec::new();
     let mut conflicts: Vec<MergeConflict> = Vec::new();
@@ -514,16 +499,6 @@ fn apply_conflicted_merge(
             }
             PathAction::WriteExisting(entry) => {
                 let bytes = repo.store().read_blob(&entry.blob)?;
-                index.entries.insert(
-                    entry.path.clone(),
-                    IndexEntry {
-                        path: entry.path.clone(),
-                        blob: entry.blob,
-                        md5: entry.md5,
-                        size: entry.size,
-                        executable: entry.executable,
-                    },
-                );
                 writes.push((entry.path, bytes, entry.executable));
             }
             PathAction::WriteMergedText {
@@ -531,35 +506,13 @@ fn apply_conflicted_merge(
                 bytes,
                 executable,
             } => {
-                let meta = repo.store().write_blob(&bytes)?;
-                index.entries.insert(
-                    path.clone(),
-                    IndexEntry {
-                        path: path.clone(),
-                        blob: meta.oid,
-                        md5: meta.md5,
-                        size: meta.size,
-                        executable,
-                    },
-                );
                 writes.push((path, bytes, executable));
             }
             PathAction::ConflictText {
                 path,
                 bytes,
-                local_entry,
                 executable,
             } => {
-                index.entries.insert(
-                    path.clone(),
-                    IndexEntry {
-                        path: local_entry.path,
-                        blob: local_entry.blob,
-                        md5: local_entry.md5,
-                        size: local_entry.size,
-                        executable,
-                    },
-                );
                 writes.push((path.clone(), bytes, executable));
                 conflicts.push(MergeConflict {
                     path,
@@ -569,20 +522,9 @@ fn apply_conflicted_merge(
             }
             PathAction::ConflictBinary {
                 path,
-                local_entry,
                 remote_bytes,
                 sidecar_path,
             } => {
-                index.entries.insert(
-                    path.clone(),
-                    IndexEntry {
-                        path: local_entry.path,
-                        blob: local_entry.blob,
-                        md5: local_entry.md5,
-                        size: local_entry.size,
-                        executable: local_entry.executable,
-                    },
-                );
                 writes.push((sidecar_path.clone(), remote_bytes, false));
                 conflicts.push(MergeConflict {
                     path,
@@ -590,17 +532,7 @@ fn apply_conflicted_merge(
                     remote_copy_path: Some(sidecar_path),
                 });
             }
-            PathAction::ConflictModifyDeleteKeepLocal { path, local_entry } => {
-                index.entries.insert(
-                    path.clone(),
-                    IndexEntry {
-                        path: local_entry.path,
-                        blob: local_entry.blob,
-                        md5: local_entry.md5,
-                        size: local_entry.size,
-                        executable: local_entry.executable,
-                    },
-                );
+            PathAction::ConflictModifyDeleteKeepLocal { path } => {
                 conflicts.push(MergeConflict {
                     path,
                     kind: ConflictKind::ModifyDelete,
@@ -612,7 +544,6 @@ fn apply_conflicted_merge(
                 remote_bytes,
                 sidecar_path,
             } => {
-                index.entries.remove(&path);
                 writes.push((sidecar_path.clone(), remote_bytes, false));
                 conflicts.push(MergeConflict {
                     path,
@@ -629,14 +560,12 @@ fn apply_conflicted_merge(
             fs::remove_file(&disk_path)?;
             prune_empty_parents(&disk_path, repo.root());
         }
-        index.entries.remove(&path);
     }
 
     for (path, bytes, executable) in writes {
         write_worktree_file(repo.root(), &path, &bytes, executable)?;
     }
 
-    repo.save_index(&index)?;
     let conflicts_json = serde_json::to_vec_pretty(&conflicts)?;
     repo.write_merge_state(target_commit, &conflicts_json)?;
     Ok(MergeOutcome::Conflicted(conflicts))
@@ -738,14 +667,12 @@ mod tests {
         let repo = LocalRepo::init(root, "main").unwrap();
 
         fs::write(root.join("notes.txt"), "line1\nline2\nline3\nline4\n").unwrap();
-        repo.stage_paths(&[Path::new("notes.txt")]).unwrap();
-        let c1 = repo.commit("base", None).unwrap();
+        let c1 = repo.commit_all("base").unwrap();
 
         // Branch feat advances cleanly (fast-forward target from main)
         repo.checkout("feat", true).unwrap();
         fs::write(root.join("notes.txt"), "line1\nline2\nline3\nline4-remote\n").unwrap();
-        repo.stage_paths(&[Path::new("notes.txt")]).unwrap();
-        let c_feat = repo.commit("feat edit end", None).unwrap();
+        let c_feat = repo.commit_all("feat edit end").unwrap();
 
         // Fast-forward main -> c_feat
         repo.checkout("main", false).unwrap();
@@ -762,8 +689,7 @@ mod tests {
         repo.checkout("side", false).unwrap();
         fs::write(root.join("notes.txt"), "line1-local\nline2\nline3\nline4\n").unwrap();
         fs::write(root.join("side_only.txt"), "side\n").unwrap();
-        repo.stage_paths(&[Path::new(".")]).unwrap();
-        let c_side = repo.commit("side edit start", None).unwrap();
+        let c_side = repo.commit_all("side edit start").unwrap();
 
         let override_author = Author {
             name: "Merge Bot".into(),
@@ -796,19 +722,16 @@ mod tests {
         let repo = LocalRepo::init(root, "main").unwrap();
 
         fs::write(root.join("doc.txt"), "alpha\nbeta\ngamma\n").unwrap();
-        repo.stage_paths(&[Path::new("doc.txt")]).unwrap();
-        let _c1 = repo.commit("base", None).unwrap();
+        let _c1 = repo.commit_all("base").unwrap();
 
         repo.checkout("remote-branch", true).unwrap();
         fs::write(root.join("doc.txt"), "alpha\nbeta-remote\ngamma\n").unwrap();
         fs::write(root.join("remote_new.txt"), "added cleanly\n").unwrap();
-        repo.stage_paths(&[Path::new(".")]).unwrap();
-        let c_remote = repo.commit("remote edit", None).unwrap();
+        let c_remote = repo.commit_all("remote edit").unwrap();
 
         repo.checkout("main", false).unwrap();
         fs::write(root.join("doc.txt"), "alpha\nbeta-local\ngamma\n").unwrap();
-        repo.stage_paths(&[Path::new("doc.txt")]).unwrap();
-        let c_local = repo.commit("local edit", None).unwrap();
+        let c_local = repo.commit_all("local edit").unwrap();
 
         let outcome = merge_commit(&repo, &c_remote, false, None).unwrap();
         let conflicts = match outcome {
@@ -837,15 +760,15 @@ mod tests {
         );
 
         // Commit is blocked while conflicts remain
-        let err = repo.commit("attempt premature commit", None).unwrap_err();
+        let err = repo.commit_all("attempt premature commit").unwrap_err();
         assert!(matches!(err, SdError::MergeConflicts(ref p) if p == &vec!["doc.txt".to_string()]));
 
-        // Resolve conflict and stage
+        // Resolve conflict
         fs::write(root.join("doc.txt"), "alpha\nbeta-resolved\ngamma\n").unwrap();
-        repo.stage_paths(&[Path::new("doc.txt")]).unwrap();
+        repo.resolve_conflicts(&[Path::new("doc.txt")]).unwrap();
         assert!(repo.status().unwrap().conflicts.is_empty());
 
-        let merge_oid = repo.commit("merge remote-branch", None).unwrap();
+        let merge_oid = repo.commit_all("merge remote-branch").unwrap();
         let merge_obj = repo.store().read_commit(&merge_oid).unwrap();
         assert_eq!(merge_obj.parents, vec![c_local, c_remote]);
         assert!(!repo.sd_dir().join("MERGE_HEAD").exists());
@@ -862,25 +785,21 @@ mod tests {
         fs::write(root.join("assets").join("img.bin"), b"\x00\x01\x02").unwrap();
         fs::write(root.join("del_local.txt"), "base-1\n").unwrap();
         fs::write(root.join("del_remote.txt"), "base-2\n").unwrap();
-        repo.stage_paths(&[Path::new(".")]).unwrap();
-        let _c1 = repo.commit("base", None).unwrap();
+        let _c1 = repo.commit_all("base").unwrap();
 
         // Remote modifies img.bin, modifies del_local.txt, deletes del_remote.txt
         repo.checkout("remote-branch", true).unwrap();
         fs::write(root.join("assets").join("img.bin"), b"\x00\x09\x09").unwrap();
         fs::write(root.join("del_local.txt"), "remote-modified\n").unwrap();
-        repo.remove_paths(&[Path::new("del_remote.txt")], false).unwrap();
-        repo.stage_paths(&[Path::new(".")]).unwrap();
-        let c_remote = repo.commit("remote changes", None).unwrap();
+        repo.remove_paths(&[Path::new("del_remote.txt")]).unwrap();
+        let c_remote = repo.commit_all("remote changes").unwrap();
 
         // Local modifies img.bin, deletes del_local.txt, modifies del_remote.txt
         repo.checkout("main", false).unwrap();
         fs::write(root.join("assets").join("img.bin"), b"\x00\x05\x05").unwrap();
-        repo.remove_paths(&[Path::new("del_local.txt")], false).unwrap();
+        repo.remove_paths(&[Path::new("del_local.txt")]).unwrap();
         fs::write(root.join("del_remote.txt"), "local-modified\n").unwrap();
-        repo.stage_paths(&[Path::new("assets/img.bin"), Path::new("del_remote.txt")])
-            .unwrap();
-        let c_local = repo.commit("local changes", None).unwrap();
+        let c_local = repo.commit_all("local changes").unwrap();
 
         let outcome = merge_commit(&repo, &c_remote, false, None).unwrap();
         let conflicts = match outcome {
@@ -941,12 +860,12 @@ mod tests {
         // Resolve all 3: keep local img.bin, keep local deletion of del_local.txt via rm, accept remote deletion of del_remote.txt via rm
         fs::remove_file(root.join("assets").join("img.bin.remote-conflict")).unwrap();
         fs::remove_file(root.join("del_local.txt.remote-conflict")).unwrap();
-        repo.stage_paths(&[Path::new("assets/img.bin")]).unwrap();
-        repo.remove_paths(&[Path::new("del_local.txt")], false).unwrap();
-        repo.remove_paths(&[Path::new("del_remote.txt")], false).unwrap();
+        repo.resolve_conflicts(&[Path::new("assets/img.bin")]).unwrap();
+        repo.remove_paths(&[Path::new("del_local.txt")]).unwrap();
+        repo.remove_paths(&[Path::new("del_remote.txt")]).unwrap();
 
         assert!(repo.status().unwrap().conflicts.is_empty());
-        let merge_oid = repo.commit("resolve binary and modify-delete", None).unwrap();
+        let merge_oid = repo.commit_all("resolve binary and modify-delete").unwrap();
         let merge_obj = repo.store().read_commit(&merge_oid).unwrap();
         assert_eq!(merge_obj.parents, vec![c_local, c_remote]);
     }
@@ -959,18 +878,15 @@ mod tests {
 
         fs::write(root.join("a.txt"), "v1\n").unwrap();
         fs::write(root.join("shared.txt"), "same\n").unwrap();
-        repo.stage_paths(&[Path::new(".")]).unwrap();
-        let _c1 = repo.commit("c1", None).unwrap();
+        let _c1 = repo.commit_all("c1").unwrap();
 
         repo.checkout("feat", true).unwrap();
         fs::write(root.join("a.txt"), "v2-remote\n").unwrap();
-        repo.stage_paths(&[Path::new("a.txt")]).unwrap();
-        let c_feat = repo.commit("feat edits a", None).unwrap();
+        let c_feat = repo.commit_all("feat edits a").unwrap();
 
         repo.checkout("main", false).unwrap();
         fs::write(root.join("b.txt"), "main-only\n").unwrap();
-        repo.stage_paths(&[Path::new("b.txt")]).unwrap();
-        let c_main = repo.commit("main adds b", None).unwrap();
+        let c_main = repo.commit_all("main adds b").unwrap();
 
         // Uncommitted edit on a.txt (touched by incoming 3-way merge) -> abort with DirtyWorktree
         fs::write(root.join("a.txt"), "dirty-local\n").unwrap();
@@ -1076,8 +992,7 @@ mod tests {
         // Fast-forward on existing branch aborts on dirty worktree without advancing HEAD
         unborn_repo.checkout("topic", true).unwrap();
         fs::write(root2.join("init.txt"), "second\n").unwrap();
-        unborn_repo.stage_paths(&[Path::new("init.txt")]).unwrap();
-        let c_topic = unborn_repo.commit("topic", None).unwrap();
+        let c_topic = unborn_repo.commit_all("topic").unwrap();
         unborn_repo.checkout("main", false).unwrap();
         fs::write(root2.join("init.txt"), "dirty-ff\n").unwrap();
         let err = merge_commit(&unborn_repo, &c_topic, false, None).unwrap_err();
@@ -1117,7 +1032,7 @@ mod tests {
     }
 
     #[test]
-    fn stage_paths_dot_and_dir_clear_locally_deleted_modify_delete_conflicts() {
+    fn resolve_conflicts_dot_and_dir_clear_locally_deleted_modify_delete_conflicts() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
         let repo = LocalRepo::init(root, "main").unwrap();
@@ -1126,37 +1041,34 @@ mod tests {
         fs::write(root.join("sub").join("keep.txt"), "stay\n").unwrap();
         fs::write(root.join("sub").join("del_in_dir.txt"), "v1\n").unwrap();
         fs::write(root.join("del_root.txt"), "v1\n").unwrap();
-        repo.stage_paths(&[Path::new(".")]).unwrap();
-        repo.commit("base", None).unwrap();
+        repo.commit_all("base").unwrap();
 
         repo.checkout("remote", true).unwrap();
         fs::write(root.join("sub").join("del_in_dir.txt"), "remote-edit\n").unwrap();
         fs::write(root.join("del_root.txt"), "remote-edit\n").unwrap();
-        repo.stage_paths(&[Path::new(".")]).unwrap();
-        let c_remote = repo.commit("remote", None).unwrap();
+        let c_remote = repo.commit_all("remote").unwrap();
 
         repo.checkout("main", false).unwrap();
         repo.remove_paths(
             &[Path::new("sub/del_in_dir.txt"), Path::new("del_root.txt")],
-            false,
         )
         .unwrap();
-        let c_local = repo.commit("local deletes", None).unwrap();
+        let c_local = repo.commit_all("local deletes").unwrap();
 
         let outcome = merge_commit(&repo, &c_remote, false, None).unwrap();
         assert!(matches!(outcome, MergeOutcome::Conflicted(ref c) if c.len() == 2));
 
-        // Remove sidecar in `sub/` and stage directory `sub` -> clears ONLY `sub/del_in_dir.txt`
+        // Remove sidecar in `sub/` and resolve directory `sub` -> clears ONLY `sub/del_in_dir.txt`
         fs::remove_file(root.join("sub").join("del_in_dir.txt.remote-conflict")).unwrap();
-        repo.stage_paths(&[Path::new("sub")]).unwrap();
+        repo.resolve_conflicts(&[Path::new("sub")]).unwrap();
         assert_eq!(repo.status().unwrap().conflicts, vec!["del_root.txt"]);
 
-        // Remove root sidecar and stage `.` -> clears remaining `del_root.txt`
+        // Remove root sidecar and resolve `.` -> clears remaining `del_root.txt`
         fs::remove_file(root.join("del_root.txt.remote-conflict")).unwrap();
-        repo.stage_paths(&[Path::new(".")]).unwrap();
+        repo.resolve_conflicts(&[Path::new(".")]).unwrap();
         assert!(repo.status().unwrap().conflicts.is_empty());
 
-        let merged = repo.commit("resolved via dir and dot", None).unwrap();
+        let merged = repo.commit_all("resolved via dir and dot").unwrap();
         assert_eq!(
             repo.store().read_commit(&merged).unwrap().parents,
             vec![c_local, c_remote]
@@ -1174,8 +1086,7 @@ mod tests {
         fs::write(root.join("gone.txt.remote-conflict"), "old-sidecar\n").unwrap();
         fs::write(root.join("bin.dat"), b"\x00\x01").unwrap();
         fs::write(root.join("bin.dat.remote-conflict"), b"\x00\x02").unwrap();
-        repo.stage_paths(&[Path::new(".")]).unwrap();
-        repo.commit("base", None).unwrap();
+        repo.commit_all("base").unwrap();
 
         // Remote modifies gone.txt, modifies bin.dat, and deletes both old *.remote-conflict tracked files
         repo.checkout("remote", true).unwrap();
@@ -1186,19 +1097,15 @@ mod tests {
                 Path::new("gone.txt.remote-conflict"),
                 Path::new("bin.dat.remote-conflict"),
             ],
-            false,
         )
         .unwrap();
-        repo.stage_paths(&[Path::new("gone.txt"), Path::new("bin.dat")])
-            .unwrap();
-        let c_remote = repo.commit("remote", None).unwrap();
+        let c_remote = repo.commit_all("remote").unwrap();
 
         // Local deletes gone.txt and modifies bin.dat (keeping both old *.remote-conflict tracked)
         repo.checkout("main", false).unwrap();
-        repo.remove_paths(&[Path::new("gone.txt")], false).unwrap();
+        repo.remove_paths(&[Path::new("gone.txt")]).unwrap();
         fs::write(root.join("bin.dat"), b"\x00\x05").unwrap();
-        repo.stage_paths(&[Path::new("bin.dat")]).unwrap();
-        repo.commit("local", None).unwrap();
+        repo.commit_all("local").unwrap();
 
         // User has an untracked file at gone.txt (merge won't write gone.txt, only sidecar)
         fs::write(root.join("gone.txt"), "untracked-new\n").unwrap();
@@ -1233,21 +1140,18 @@ mod tests {
         fs::create_dir_all(root.join("a").join("nested")).unwrap();
         fs::write(root.join("a").join("nested").join("b.txt"), "dir-content\n").unwrap();
         fs::write(root.join("other.txt"), "base\n").unwrap();
-        repo.stage_paths(&[Path::new(".")]).unwrap();
-        repo.commit("base has dir a/nested/b.txt", None).unwrap();
+        repo.commit_all("base has dir a/nested/b.txt").unwrap();
 
         // Branch feat replaces subtree a/nested/b.txt with file `a`
         repo.checkout("feat", true).unwrap();
-        repo.remove_paths(&[Path::new("a/nested/b.txt")], false).unwrap();
+        repo.remove_paths(&[Path::new("a/nested/b.txt")]).unwrap();
         fs::write(root.join("a"), "file-a\n").unwrap();
-        repo.stage_paths(&[Path::new("a")]).unwrap();
-        let c_feat = repo.commit("replace dir a with file a", None).unwrap();
+        let c_feat = repo.commit_all("replace dir a with file a").unwrap();
 
         // Branch main makes unrelated edit to other.txt -> 3-way merge replaces cleanly tracked a/nested/b.txt with file a
         repo.checkout("main", false).unwrap();
         fs::write(root.join("other.txt"), "main-edit\n").unwrap();
-        repo.stage_paths(&[Path::new("other.txt")]).unwrap();
-        let c_main = repo.commit("main edit", None).unwrap();
+        let c_main = repo.commit_all("main edit").unwrap();
 
         // First verify untracked file inside a/ still aborts with DirtyWorktree
         fs::write(root.join("a").join("untracked.txt"), "keep-me\n").unwrap();

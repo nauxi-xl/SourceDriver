@@ -350,8 +350,7 @@ mod tests {
         alice.create_file(&n2.id, "web.txt", "text/plain", b"w").await.unwrap();
         let (local, dl) = bare_local();
         std::fs::write(dl.path().join("mine.txt"), "m").unwrap();
-        local.stage_paths(&[Path::new(".")]).unwrap();
-        let mine = local.commit("mine", None).unwrap();
+        let mine = local.commit_all("mine").unwrap();
         link_remote(&local, &alice, "n2").await.unwrap();
         assert_eq!(local.resolve_head_commit().unwrap(), Some(mine));
         assert!(matches!(pull(&local, &alice, false).await, Err(SdError::UnrelatedHistories)));
