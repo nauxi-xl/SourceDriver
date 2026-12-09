@@ -38,10 +38,27 @@ fn cli_local_init_add_commit_branch_checkout_merge_log_diff() {
 
     sd(p, &["merge", "feat"]).success();
     assert_eq!(std::fs::read_to_string(p.join("b.txt")).unwrap(), "feature\n");
-    sd(p, &["log", "--oneline"]).success().stdout(
-        predicate::str::contains("add b").and(predicate::str::contains("edit a")).and(predicate::str::contains("init")),
-    );
+    let log_out = sd(p, &["log", "--oneline"])
+        .success()
+        .stdout(
+            predicate::str::contains("add b").and(predicate::str::contains("edit a")).and(predicate::str::contains("init")),
+        )
+        .get_output()
+        .stdout
+        .clone();
     sd(p, &["log", "-n", "1"]).success().stdout(predicate::str::contains("commit "));
+
+    let log_str = String::from_utf8(log_out).unwrap();
+    let init_hash = log_str
+        .lines()
+        .find(|line| line.ends_with(" init"))
+        .and_then(|line| line.split_whitespace().next())
+        .unwrap();
+    assert_eq!(init_hash.len(), 7);
+    sd(p, &["checkout", init_hash]).success();
+    sd(p, &["status"]).success().stdout(predicate::str::contains("HEAD detached"));
+    assert!(!p.join("b.txt").exists());
+    assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "one\ntwo\nthree\n");
 }
 
 #[test]

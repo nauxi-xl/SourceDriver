@@ -100,6 +100,67 @@ impl ObjectStore {
         Ok(serde_json::from_slice(&raw)?)
     }
 
+    /// Resolves a 4-to-64 character hexadecimal commit prefix to a full `ObjectId`.
+    pub fn resolve_commit_prefix(&self, prefix: &str) -> SdResult<ObjectId> {
+        let lower = prefix.to_ascii_lowercase();
+        if !(4..=64).contains(&lower.len())
+            || !lower
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(SdError::Other(format!(
+                "invalid commit prefix '{prefix}': expected 4 to 64 hex characters"
+            )));
+        }
+
+        if lower.len() == 64 {
+            let oid = ObjectId::parse(&lower)?;
+            if self.object_path(ObjectKind::Commit, &oid)?.is_file() {
+                return Ok(oid);
+            }
+            return Err(SdError::Other(format!("commit '{prefix}' not found")));
+        }
+
+        let (dir_prefix, file_prefix) = lower.split_at(2);
+        let shard_dir = self
+            .objects_dir
+            .join(ObjectKind::Commit.dir_name())
+            .join(dir_prefix);
+        let mut matches = Vec::new();
+        if shard_dir.is_dir() {
+            for entry in fs::read_dir(&shard_dir)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                if !name.starts_with(file_prefix) {
+                    continue;
+                }
+                let full = format!("{dir_prefix}{name}");
+                if let Ok(oid) = ObjectId::parse(&full) {
+                    matches.push(oid);
+                }
+            }
+        }
+        matches.sort();
+        matches.dedup();
+        match matches.len() {
+            0 => Err(SdError::Other(format!("commit '{prefix}' not found"))),
+            1 => Ok(matches.into_iter().next().unwrap()),
+            _ => {
+                let candidates: Vec<&str> = matches.iter().map(|id| &id.as_str()[..12]).collect();
+                Err(SdError::Other(format!(
+                    "ambiguous commit prefix '{prefix}': matches {}",
+                    candidates.join(", ")
+                )))
+            }
+        }
+    }
+
     /// Returns `true` if `oid` exists in any object namespace (`blobs`, `trees`, or `commits`).
     pub fn has_object(&self, oid: &ObjectId) -> bool {
         matches!(self.locate_object(oid), Ok(Some(_)))
@@ -585,5 +646,71 @@ mod tests {
 
         let missing = sha256_id(b"not in store");
         assert!(store.pack_objects(&[missing]).is_err());
+    }
+
+    #[test]
+    fn resolve_commit_prefix_handles_short_full_uppercase_short_reject_and_ambiguity() {
+        let tmp = TempDir::new().unwrap();
+        let sd_dir = tmp.path().join(".sd");
+        let store = ObjectStore::new(&sd_dir);
+        store.init_dirs().unwrap();
+
+        let blob = store.write_blob(b"hello").unwrap();
+        let tree_oid = store
+            .write_tree(&Tree::new(vec![TreeEntry {
+                path: "hello.txt".into(),
+                blob: blob.oid,
+                md5: blob.md5,
+                size: blob.size,
+                executable: false,
+            }]))
+            .unwrap();
+        let commit_oid = store
+            .write_commit(&Commit {
+                version: 1,
+                tree: tree_oid,
+                parents: vec![],
+                author: Author {
+                    name: "Tester".into(),
+                    email: "tester@example.com".into(),
+                },
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                message: "initial".into(),
+                source: CommitSource::Cli,
+            })
+            .unwrap();
+
+        let hex = commit_oid.as_str();
+        assert_eq!(store.resolve_commit_prefix(&hex[..4]).unwrap(), commit_oid);
+        assert_eq!(store.resolve_commit_prefix(&hex[..7]).unwrap(), commit_oid);
+        assert_eq!(
+            store
+                .resolve_commit_prefix(&hex[..8].to_ascii_uppercase())
+                .unwrap(),
+            commit_oid
+        );
+        assert_eq!(store.resolve_commit_prefix(hex).unwrap(), commit_oid);
+
+        assert!(store.resolve_commit_prefix(&hex[..3]).is_err());
+        assert!(store.resolve_commit_prefix("").is_err());
+        assert!(store.resolve_commit_prefix("zzzz").is_err());
+
+        let missing_prefix = if &hex[..4] == "0000" { "ffff" } else { "0000" };
+        assert!(store.resolve_commit_prefix(missing_prefix).is_err());
+
+        let shard = if &hex[..2] == "aa" { "bb" } else { "aa" };
+        let id1 = format!("{shard}11a{:059}", 1);
+        let id2 = format!("{shard}11b{:059}", 2);
+        let shard_dir = sd_dir.join("objects").join("commits").join(shard);
+        fs::create_dir_all(&shard_dir).unwrap();
+        fs::write(shard_dir.join(&id1[2..]), b"").unwrap();
+        fs::write(shard_dir.join(&id2[2..]), b"").unwrap();
+
+        let err = store
+            .resolve_commit_prefix(&format!("{shard}11"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&id1[..12]), "unexpected ambiguity error: {err}");
+        assert!(err.contains(&id2[..12]), "unexpected ambiguity error: {err}");
     }
 }

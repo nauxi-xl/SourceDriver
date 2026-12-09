@@ -220,6 +220,22 @@ impl LocalRepo {
         }
     }
 
+    /// Resolves a revision specifier (`HEAD`, local branch, remote ref, or commit prefix) to an `ObjectId`.
+    pub fn resolve_revision(&self, spec: &str) -> SdResult<ObjectId> {
+        if spec == "HEAD" {
+            return self
+                .resolve_head_commit()?
+                .ok_or_else(|| SdError::Other("HEAD has no commits yet".into()));
+        }
+        if let Some(oid) = self.read_valid_ref(&format!("refs/heads/{spec}"))? {
+            return Ok(oid);
+        }
+        if let Some(oid) = self.read_valid_ref(&format!("refs/remotes/{spec}"))? {
+            return Ok(oid);
+        }
+        self.store.resolve_commit_prefix(spec)
+    }
+
     /// Reads a ref relative to `.sd/` (for example `"refs/heads/main"`).
     pub fn read_ref(&self, ref_rel_path: &str) -> SdResult<Option<ObjectId>> {
         let path = self.ref_path(ref_rel_path)?;
@@ -657,15 +673,11 @@ impl LocalRepo {
         }
 
         let (target_oid, new_head) =
-            if let Some(branch_oid) = self.read_ref(&format!("refs/heads/{target}"))? {
+            if let Some(branch_oid) = self.read_valid_ref(&format!("refs/heads/{target}"))? {
                 (branch_oid, HeadState::Branch(target.to_string()))
-            } else if let Ok(oid) = ObjectId::parse(target) {
-                self.store.read_commit(&oid)?;
-                (oid.clone(), HeadState::Detached(oid))
             } else {
-                return Err(SdError::Other(format!(
-                    "unknown branch or commit '{target}'"
-                )));
+                let oid = self.resolve_revision(target)?;
+                (oid.clone(), HeadState::Detached(oid))
             };
 
         let target_commit = self.store.read_commit(&target_oid)?;
@@ -924,6 +936,13 @@ impl LocalRepo {
         }
 
         Ok(dist)
+    }
+
+    fn read_valid_ref(&self, ref_rel_path: &str) -> SdResult<Option<ObjectId>> {
+        if self.ref_path(ref_rel_path).is_err() {
+            return Ok(None);
+        }
+        self.read_ref(ref_rel_path)
     }
 
     fn ref_path(&self, ref_rel_path: &str) -> SdResult<PathBuf> {
@@ -1789,5 +1808,51 @@ mod tests {
         fs::remove_file(root.join("bin.dat.remote-conflict")).unwrap();
         repo.commit_all("resolved merge").unwrap();
         assert!(!repo.status().unwrap().in_merge);
+    }
+
+    #[test]
+    fn resolve_revision_and_checkout_precedence() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = LocalRepo::init(root, "main").unwrap();
+
+        fs::write(root.join("a.txt"), "v1\n").unwrap();
+        let c1 = repo.commit_all("first").unwrap();
+        fs::write(root.join("a.txt"), "v2\n").unwrap();
+        let c2 = repo.commit_all("second").unwrap();
+
+        repo.write_ref("refs/remotes/drive/main", &c1).unwrap();
+
+        assert_eq!(repo.resolve_revision("HEAD").unwrap(), c2);
+        assert_eq!(repo.resolve_revision("main").unwrap(), c2);
+        assert_eq!(repo.resolve_revision("drive/main").unwrap(), c1);
+        assert_eq!(repo.resolve_revision(&c1.as_str()[..7]).unwrap(), c1);
+        assert!(repo.resolve_revision("../bad").is_err());
+
+        let deadbeef_shard = repo.sd_dir().join("objects").join("commits").join("de");
+        fs::create_dir_all(&deadbeef_shard).unwrap();
+        let synthetic_oid = format!("deadbeef{:056}", 1);
+        fs::write(deadbeef_shard.join(&synthetic_oid[2..]), b"").unwrap();
+        assert_eq!(
+            repo.store().resolve_commit_prefix("deadbeef").unwrap().as_str(),
+            synthetic_oid
+        );
+
+        repo.create_branch("deadbeef", Some(&c2)).unwrap();
+        assert_eq!(repo.resolve_revision("deadbeef").unwrap(), c2);
+
+        let checked_out = repo.checkout("deadbeef", false).unwrap();
+        assert_eq!(checked_out, c2);
+        assert_eq!(repo.head().unwrap(), HeadState::Branch("deadbeef".into()));
+
+        let short_out = repo.checkout(&c1.as_str()[..7], false).unwrap();
+        assert_eq!(short_out, c1);
+        assert_eq!(repo.head().unwrap(), HeadState::Detached(c1.clone()));
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "v1\n");
+
+        repo.checkout("main", false).unwrap();
+        let remote_out = repo.checkout("drive/main", false).unwrap();
+        assert_eq!(remote_out, c1);
+        assert_eq!(repo.head().unwrap(), HeadState::Detached(c1));
     }
 }
