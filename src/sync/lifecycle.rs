@@ -6,10 +6,10 @@ use futures_util::{stream, StreamExt};
 use crate::core::merge::merge_commit;
 use crate::core::repo::LocalRepo;
 use crate::drive::client::DriveClient;
-use crate::drive::types::GdocMode;
+use crate::drive::types::{DriveRole, GdocMode};
 use crate::error::{SdError, SdResult};
 use crate::sync::fetch_pull::{fetch, pull, repo_folder_id};
-use crate::sync::lock::{force_unlock, inspect_lock};
+use crate::sync::lock::{force_unlock, inspect_lock, LockGuard};
 use crate::sync::push::push;
 use crate::sync::remote;
 use crate::sync::web_drift::scan_live_tree;
@@ -174,10 +174,45 @@ pub async fn clone_repo(client: &dyn DriveClient, target: &str, dest_dir: &Path)
     let sd = remote::find_sd_folder(client, &folder).await?;
     let meta = remote::read_repo_meta(client, &sd.id).await?;
     std::fs::create_dir_all(dest_dir)?;
-    let repo = LocalRepo::init(dest_dir, &meta.default_branch)?;
+    let author_fallback = client
+        .current_user()
+        .await
+        .ok()
+        .map(|u| (Some(u.display_name), Some(u.email)));
+    let repo = LocalRepo::init_with_author(dest_dir, &meta.default_branch, author_fallback)?;
     link_config(&repo, &folder, &meta.repo_id)?;
     pull(&repo, client, false).await?;
     Ok(repo)
+}
+
+/// Reads the remote `gdoc_mode` from `.sd/repo.json`.
+pub async fn get_remote_gdoc_mode(repo: &LocalRepo, client: &dyn DriveClient) -> SdResult<GdocMode> {
+    let folder = repo_folder_id(repo)?;
+    let sd = remote::find_sd_folder(client, &folder).await?;
+    Ok(remote::read_repo_meta(client, &sd.id).await?.gdoc_mode)
+}
+
+/// Updates the remote `gdoc_mode` in `.sd/repo.json` (Editor-only, under the cooperative lock).
+pub async fn set_remote_gdoc_mode(
+    repo: &LocalRepo,
+    client: &dyn DriveClient,
+    mode: GdocMode,
+) -> SdResult<()> {
+    let folder = repo_folder_id(repo)?;
+    if client.get_role(&folder).await? != DriveRole::Editor {
+        return Err(SdError::PermissionDenied("only Drive editors can change gdoc_mode".into()));
+    }
+    let sd = remote::find_sd_folder(client, &folder).await?;
+    let guard = LockGuard::acquire(client, &sd.id, "config", Utc::now()).await?;
+    let res = async {
+        let mut meta = remote::read_repo_meta(client, &sd.id).await?;
+        meta.gdoc_mode = mode;
+        remote::write_repo_meta(client, &sd.id, &meta).await
+    }
+    .await;
+    let rel = guard.release(client).await;
+    res?;
+    rel
 }
 
 /// Removes `lock.json`; without `force` only a plain expired lock may be removed.
@@ -329,6 +364,17 @@ mod tests {
             assert_eq!(std::fs::read_to_string(dest.path().join("c/d/b.txt")).unwrap(), "2");
             assert_eq!(cloned.resolve_head_commit().unwrap(), head);
             assert_eq!(cloned.log(10).unwrap().len(), env.repo.log(10).unwrap().len());
+            let cfg = cloned.load_config().unwrap();
+            if std::env::var("SD_AUTHOR_NAME").ok().filter(|s| !s.trim().is_empty()).is_none()
+                && std::env::var("GIT_AUTHOR_NAME").ok().filter(|s| !s.trim().is_empty()).is_none()
+            {
+                assert_eq!(cfg.author_name, "bob");
+            }
+            if std::env::var("SD_AUTHOR_EMAIL").ok().filter(|s| !s.trim().is_empty()).is_none()
+                && std::env::var("GIT_AUTHOR_EMAIL").ok().filter(|s| !s.trim().is_empty()).is_none()
+            {
+                assert_eq!(cfg.author_email, "bob@x.com");
+            }
         }
     }
 
@@ -447,5 +493,21 @@ mod tests {
         assert!(report.notes.iter().any(|n| n.contains("index.json")), "{report:?}");
         assert!(report.notes.iter().any(|n| n.contains("drive_state.json")), "{report:?}");
         assert!(!index_path.exists() && !drive_state_path.exists());
+    }
+
+    #[tokio::test]
+    async fn set_and_get_remote_gdoc_mode_enforces_editor_role() {
+        let env = env().await;
+        assert_eq!(get_remote_gdoc_mode(&env.repo, &env.alice).await.unwrap(), GdocMode::Pointer);
+
+        set_remote_gdoc_mode(&env.repo, &env.alice, GdocMode::Ignore).await.unwrap();
+        assert_eq!(get_remote_gdoc_mode(&env.repo, &env.alice).await.unwrap(), GdocMode::Ignore);
+
+        let viewer = env.alice.clone_as(user("bob"), DriveRole::Viewer);
+        assert!(matches!(
+            set_remote_gdoc_mode(&env.repo, &viewer, GdocMode::Pointer).await,
+            Err(SdError::PermissionDenied(_))
+        ));
+        assert_eq!(get_remote_gdoc_mode(&env.repo, &env.alice).await.unwrap(), GdocMode::Ignore);
     }
 }

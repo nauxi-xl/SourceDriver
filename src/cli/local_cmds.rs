@@ -1,9 +1,10 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::auth::{FileTokenStore, KeyringTokenStore, TokenStore};
 use crate::core::merge::{merge_abort, merge_commit, MergeOutcome};
 use crate::core::object::{Commit, CommitSource, ObjectId};
-use crate::core::repo::LocalRepo;
+use crate::core::repo::{validate_branch_name, LocalRepo};
 use crate::error::{SdError, SdResult};
 
 fn open() -> SdResult<LocalRepo> {
@@ -12,9 +13,68 @@ fn open() -> SdResult<LocalRepo> {
 
 pub fn init() -> SdResult<()> {
     let cwd = std::env::current_dir()?;
-    LocalRepo::init(&cwd, "main")?;
+    let author_fallback = FileTokenStore::with_default_dir()
+        .ok()
+        .and_then(|f| KeyringTokenStore::new(f).load_tokens().ok().flatten())
+        .map(|t| (t.account_name, t.account_email));
+    LocalRepo::init_with_author(&cwd, "main", author_fallback)?;
     println!("Initialized empty sd repository in {}", cwd.join(".sd").display());
     Ok(())
+}
+
+pub fn config_list() -> SdResult<()> {
+    let cfg = open()?.load_config()?;
+    println!("author.name={}", cfg.author_name);
+    println!("author.email={}", cfg.author_email);
+    println!("default_branch={}", cfg.default_branch);
+    if let Some(id) = &cfg.repo_folder_id {
+        println!("remote.folder_id={id}");
+    }
+    Ok(())
+}
+
+pub fn config_get(key: &str) -> SdResult<()> {
+    let cfg = open()?.load_config()?;
+    let val = match key {
+        "author.name" => cfg.author_name,
+        "author.email" => cfg.author_email,
+        "default_branch" => cfg.default_branch,
+        "remote.folder_id" => cfg
+            .repo_folder_id
+            .ok_or_else(|| SdError::Other("remote.folder_id is not set; run `sd remote link`".into()))?,
+        _ => return Err(SdError::Other(format!("unknown config key '{key}'"))),
+    };
+    println!("{val}");
+    Ok(())
+}
+
+pub fn config_set(key: &str, value: &str) -> SdResult<()> {
+    let repo = open()?;
+    let mut cfg = repo.load_config()?;
+    let trimmed = value.trim();
+    match key {
+        "author.name" => {
+            if trimmed.is_empty() {
+                return Err(SdError::Other("author.name must not be empty".into()));
+            }
+            cfg.author_name = trimmed.to_string();
+        }
+        "author.email" => {
+            if trimmed.is_empty() {
+                return Err(SdError::Other("author.email must not be empty".into()));
+            }
+            cfg.author_email = trimmed.to_string();
+        }
+        "default_branch" => {
+            validate_branch_name(trimmed)?;
+            cfg.default_branch = trimmed.to_string();
+        }
+        "remote.folder_id" => {
+            return Err(SdError::Other("remote.folder_id is read-only; use `sd remote link`".into()));
+        }
+        _ => return Err(SdError::Other(format!("unknown config key '{key}'"))),
+    }
+    repo.save_config(&cfg)
 }
 
 pub fn status() -> SdResult<()> {

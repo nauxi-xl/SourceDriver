@@ -286,7 +286,7 @@ impl LocalRepo {
             return Err(err("a merge is in progress; finish it with `sd commit` first"));
         }
         if !self.worktree_changes()?.is_empty() {
-            return Err(err("uncommitted changes; run `sd commit` or `sd amend` first"));
+            return Err(err("uncommitted changes; run `sd commit`, `sd amend`, or `sd publish -a -m <title>`"));
         }
         if title.trim().is_empty() {
             return Err(err("publish title must not be empty"));

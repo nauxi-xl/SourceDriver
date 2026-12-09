@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use crate::auth::{FileTokenStore, KeyringTokenStore, OAuthFlow, TokenStore};
 use crate::core::repo::LocalRepo;
-use crate::drive::{DriveClient, HttpDriveClient};
+use crate::drive::{DriveClient, GdocMode, HttpDriveClient};
 use crate::error::{SdError, SdResult};
 use crate::sync::fetch_pull::{self, PullOutcome};
 use crate::sync::lifecycle::{self, parse_drive_target, DriveTarget};
@@ -149,13 +149,13 @@ pub async fn pull(allow_unrelated: bool) -> SdResult<()> {
     Ok(())
 }
 
-pub async fn publish(title: Option<&str>, description: Option<&str>, resume: bool) -> SdResult<()> {
+pub async fn publish(title: Option<&str>, description: Option<&str>, all: bool, resume: bool) -> SdResult<()> {
     let repo = repo()?;
     let client = client().await?;
     let r = if resume {
         publish::publish_resume(&repo, &client).await?
     } else {
-        publish::publish(&repo, &client, title.unwrap_or_default(), description).await?
+        publish::publish_with_all(&repo, &client, title.unwrap_or_default(), description, all).await?
     };
     let p = &r.push;
     let what = match r.drafts_folded {
@@ -177,6 +177,33 @@ pub async fn unlock(force: bool) -> SdResult<()> {
     let n = lifecycle::unlock_remote(&repo()?, &client().await?, force).await?;
     println!("Removed {n} lock file(s).");
     Ok(())
+}
+
+pub async fn config_get(key: &str) -> SdResult<()> {
+    if key != "gdoc_mode" {
+        return super::local_cmds::config_get(key);
+    }
+    let mode = lifecycle::get_remote_gdoc_mode(&repo()?, &client().await?).await?;
+    println!(
+        "{}",
+        match mode {
+            GdocMode::Pointer => "pointer",
+            GdocMode::Ignore => "ignore",
+        }
+    );
+    Ok(())
+}
+
+pub async fn config_set(key: &str, value: &str) -> SdResult<()> {
+    if key != "gdoc_mode" {
+        return super::local_cmds::config_set(key, value);
+    }
+    let mode = match value.trim() {
+        "pointer" => GdocMode::Pointer,
+        "ignore" => GdocMode::Ignore,
+        _ => return Err(SdError::Other(format!("invalid gdoc_mode '{value}'; expected 'pointer' or 'ignore'"))),
+    };
+    lifecycle::set_remote_gdoc_mode(&repo()?, &client().await?, mode).await
 }
 
 pub async fn doctor(recover: bool) -> SdResult<()> {

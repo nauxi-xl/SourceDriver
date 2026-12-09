@@ -266,3 +266,47 @@ fn cli_show_and_diff_with_revisions() {
             .and(predicate::str::contains("+gamma").not()),
     );
 }
+
+#[test]
+fn cli_config_list_get_set_and_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    sd(p, &["init"]).success();
+
+    sd(p, &["config"]).success().stdout(
+        predicate::str::contains("author.name=Tester")
+            .and(predicate::str::contains("author.email=tester@example.com"))
+            .and(predicate::str::contains("default_branch=main")),
+    );
+    sd(p, &["config", "list"])
+        .success()
+        .stdout(predicate::str::contains("author.name=Tester"));
+    sd(p, &["config", "get", "author.name"])
+        .success()
+        .stdout(predicate::str::contains("Tester"));
+
+    sd(p, &["config", "set", "author.name", "Bob"]).success();
+    sd(p, &["config", "set", "author.email", "bob@example.com"]).success();
+    sd(p, &["config", "set", "default_branch", "trunk"]).success();
+    sd(p, &["config", "get", "author.name"])
+        .success()
+        .stdout(predicate::str::contains("Bob"));
+    sd(p, &["config", "get", "author.email"])
+        .success()
+        .stdout(predicate::str::contains("bob@example.com"));
+    sd(p, &["config", "get", "default_branch"])
+        .success()
+        .stdout(predicate::str::contains("trunk"));
+
+    // Reject empty values, invalid branch names, unset/read-only remote.folder_id, and unknown keys.
+    sd(p, &["config", "set", "author.name", ""]).failure().code(1);
+    sd(p, &["config", "set", "author.email", "   "]).failure().code(1);
+    sd(p, &["config", "set", "default_branch", "bad branch"]).failure().code(1);
+    sd(p, &["config", "get", "remote.folder_id"]).failure().code(1);
+    sd(p, &["config", "set", "remote.folder_id", "abc"]).failure().code(1);
+    sd(p, &["config", "get", "unknown.key"]).failure().code(1);
+    sd(p, &["config", "set", "unknown.key", "val"]).failure().code(1);
+
+    // `-a` and `--resume` conflict on `sd publish`.
+    sd(p, &["publish", "-a", "--resume"]).failure();
+}

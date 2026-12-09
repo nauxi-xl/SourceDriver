@@ -12,7 +12,7 @@ use crate::error::{SdError, SdResult};
 pub const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-const ABOUT_URL: &str = "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)";
+const ABOUT_URL: &str = "https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress)";
 const LOGIN_TIMEOUT_SECS: u64 = 300;
 /// Refresh slightly early so a token never expires mid-request.
 const EXPIRY_SKEW_SECS: i64 = 60;
@@ -130,6 +130,7 @@ impl OAuthFlow {
             refresh_token: t.refresh_token.or_else(|| old_refresh.map(String::from)),
             expires_at: (Utc::now() + Duration::seconds(t.expires_in)).to_rfc3339_opts(SecondsFormat::Secs, true),
             account_email: None,
+            account_name: None,
         })
     }
 
@@ -174,14 +175,25 @@ impl OAuthFlow {
             .map_err(|_| SdError::Other("timed out waiting for the browser sign-in".into()))??;
 
         let mut tokens = self.exchange_code(&code, &verifier, &redirect).await?;
-        tokens.account_email = self.fetch_email(&tokens.access_token).await;
+        let (name, email) = self.fetch_user_info(&tokens.access_token).await;
+        tokens.account_name = name;
+        tokens.account_email = email;
         store.save_tokens(&tokens)?;
         Ok(tokens)
     }
 
-    async fn fetch_email(&self, access_token: &str) -> Option<String> {
-        let v: serde_json::Value = self.http.get(ABOUT_URL).bearer_auth(access_token).send().await.ok()?.json().await.ok()?;
-        v["user"]["emailAddress"].as_str().map(String::from)
+    async fn fetch_user_info(&self, access_token: &str) -> (Option<String>, Option<String>) {
+        let Ok(resp) = self.http.get(ABOUT_URL).bearer_auth(access_token).send().await else {
+            return (None, None);
+        };
+        let Ok(v) = resp.json::<serde_json::Value>().await else {
+            return (None, None);
+        };
+        let non_empty = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        (
+            non_empty(v["user"]["displayName"].as_str()),
+            non_empty(v["user"]["emailAddress"].as_str()),
+        )
     }
 
     /// Returns a non-expired access token, refreshing and persisting it when needed.
@@ -194,6 +206,7 @@ impl OAuthFlow {
         let refresh = tokens.refresh_token.clone().ok_or(SdError::AuthRequired)?;
         let mut fresh = self.refresh(&refresh).await?;
         fresh.account_email = tokens.account_email;
+        fresh.account_name = tokens.account_name;
         store.save_tokens(&fresh)?;
         Ok(fresh.access_token)
     }
@@ -263,6 +276,7 @@ mod tests {
             refresh_token: Some("r".into()),
             expires_at: "2099-01-01T00:00:00Z".into(),
             account_email: None,
+            account_name: None,
         };
         store.save_tokens(&t).unwrap();
         assert_eq!(store.load_tokens().unwrap(), Some(t));
@@ -304,6 +318,7 @@ mod tests {
                 refresh_token: None,
                 expires_at: "2099-01-01T00:00:00Z".into(),
                 account_email: None,
+                account_name: None,
             })
             .unwrap();
         assert_eq!(flow.valid_access_token(&store).await.unwrap(), "tok");
@@ -313,8 +328,47 @@ mod tests {
                 refresh_token: None,
                 expires_at: "2000-01-01T00:00:00Z".into(),
                 account_email: None,
+                account_name: None,
             })
             .unwrap();
         assert!(matches!(flow.valid_access_token(&store).await, Err(SdError::AuthRequired)));
+    }
+
+    #[tokio::test]
+    async fn valid_access_token_refresh_preserves_account_name_and_email() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"access_token":"new_tok","expires_in":3600}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileTokenStore::new(dir.path());
+        store
+            .save_tokens(&StoredTokens {
+                access_token: "old".into(),
+                refresh_token: Some("ref".into()),
+                expires_at: "2000-01-01T00:00:00Z".into(),
+                account_email: Some("alice@gmail.com".into()),
+                account_name: Some("Alice".into()),
+            })
+            .unwrap();
+        let flow = OAuthFlow::with_endpoints(
+            OAuthClientConfig { client_id: "i".into(), client_secret: "s".into() },
+            AUTH_URL.into(),
+            format!("http://{addr}/token"),
+        );
+        assert_eq!(flow.valid_access_token(&store).await.unwrap(), "new_tok");
+        let saved = store.load_tokens().unwrap().unwrap();
+        assert_eq!(saved.account_email.as_deref(), Some("alice@gmail.com"));
+        assert_eq!(saved.account_name.as_deref(), Some("Alice"));
     }
 }

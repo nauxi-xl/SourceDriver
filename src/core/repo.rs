@@ -55,6 +55,15 @@ pub struct LocalRepo {
 impl LocalRepo {
     /// Initializes a new repository at `root` with `default_branch`.
     pub fn init(root: &Path, default_branch: &str) -> SdResult<Self> {
+        Self::init_with_author(root, default_branch, None)
+    }
+
+    /// Initializes a new repository at `root` with `default_branch` and an optional `(name, email)` fallback.
+    pub fn init_with_author(
+        root: &Path,
+        default_branch: &str,
+        author_fallback: Option<(Option<String>, Option<String>)>,
+    ) -> SdResult<Self> {
         validate_branch_name(default_branch)?;
         let sd_dir = root.join(".sd");
         if sd_dir.join("HEAD").exists() {
@@ -76,12 +85,14 @@ impl LocalRepo {
             store,
         };
 
+        let (author_name, author_email) =
+            resolve_author(author_fallback.as_ref(), |k| std::env::var(k).ok());
         let config = LocalConfig {
             repo_id: None,
             repo_folder_id: None,
             default_branch: default_branch.to_string(),
-            author_name: default_author_name(),
-            author_email: default_author_email(),
+            author_name,
+            author_email,
         };
         repo.save_config(&config)?;
         repo.set_head(&HeadState::Branch(default_branch.to_string()))?;
@@ -1126,7 +1137,7 @@ pub(crate) fn collect_branch_refs(
     Ok(())
 }
 
-fn validate_branch_name(name: &str) -> SdResult<()> {
+pub(crate) fn validate_branch_name(name: &str) -> SdResult<()> {
     if name.is_empty() || name.starts_with('/') || name.ends_with('/') {
         return Err(SdError::Other(format!("invalid branch name '{name}'")));
     }
@@ -1322,26 +1333,29 @@ pub(crate) fn set_file_executable(path: &Path, executable: bool) -> SdResult<()>
     Ok(())
 }
 
-fn default_author_name() -> String {
-    for key in ["SD_AUTHOR_NAME", "GIT_AUTHOR_NAME", "USER", "USERNAME"] {
-        if let Ok(val) = std::env::var(key) {
-            if !val.trim().is_empty() {
-                return val;
-            }
-        }
-    }
-    "SourceDriver User".to_string()
+fn non_empty_env(env: &impl Fn(&str) -> Option<String>, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|k| env(k).filter(|v| !v.trim().is_empty()))
 }
 
-fn default_author_email() -> String {
-    for key in ["SD_AUTHOR_EMAIL", "GIT_AUTHOR_EMAIL"] {
-        if let Ok(val) = std::env::var(key) {
-            if !val.trim().is_empty() {
-                return val;
-            }
-        }
-    }
-    "user@sourcedriver.local".to_string()
+fn resolve_author(
+    fallback: Option<&(Option<String>, Option<String>)>,
+    env: impl Fn(&str) -> Option<String>,
+) -> (String, String) {
+    let fb_name = fallback
+        .and_then(|(n, _)| n.as_deref())
+        .filter(|s| !s.trim().is_empty());
+    let fb_email = fallback
+        .and_then(|(_, e)| e.as_deref())
+        .filter(|s| !s.trim().is_empty());
+    let name = non_empty_env(&env, &["SD_AUTHOR_NAME", "GIT_AUTHOR_NAME"])
+        .or_else(|| fb_name.map(str::to_string))
+        .or_else(|| non_empty_env(&env, &["USER", "USERNAME"]))
+        .unwrap_or_else(|| "SourceDriver User".to_string());
+    let email = non_empty_env(&env, &["SD_AUTHOR_EMAIL", "GIT_AUTHOR_EMAIL"])
+        .or_else(|| fb_email.map(str::to_string))
+        .unwrap_or_else(|| "user@sourcedriver.local".to_string());
+    (name, email)
 }
 
 #[cfg(test)]
@@ -1974,5 +1988,49 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "during-merge\n");
         let err_all = repo.restore_paths(&[], true).unwrap_err();
         assert!(err_all.to_string().contains("sd merge --abort"));
+    }
+
+    #[test]
+    fn init_with_author_uses_env_over_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let fallback = Some((Some("Alice".to_string()), Some("alice@gmail.com".to_string())));
+        let repo = LocalRepo::init_with_author(tmp.path(), "main", fallback.clone()).unwrap();
+        let cfg = repo.load_config().unwrap();
+        if std::env::var("SD_AUTHOR_NAME").ok().filter(|s| !s.trim().is_empty()).is_none()
+            && std::env::var("GIT_AUTHOR_NAME").ok().filter(|s| !s.trim().is_empty()).is_none()
+        {
+            assert_eq!(cfg.author_name, "Alice");
+        }
+        if std::env::var("SD_AUTHOR_EMAIL").ok().filter(|s| !s.trim().is_empty()).is_none()
+            && std::env::var("GIT_AUTHOR_EMAIL").ok().filter(|s| !s.trim().is_empty()).is_none()
+        {
+            assert_eq!(cfg.author_email, "alice@gmail.com");
+        }
+
+        // Env vars override Google account fallback, which overrides OS username/default.
+        let (name, email) = resolve_author(fallback.as_ref(), |k| match k {
+            "SD_AUTHOR_NAME" => Some("Env Name".into()),
+            "GIT_AUTHOR_EMAIL" => Some("env@example.com".into()),
+            "USER" => Some("osuser".into()),
+            _ => None,
+        });
+        assert_eq!(name, "Env Name");
+        assert_eq!(email, "env@example.com");
+
+        // Fallback overrides OS username when SD_AUTHOR_* / GIT_AUTHOR_* are unset.
+        let (name, email) = resolve_author(fallback.as_ref(), |k| match k {
+            "USER" => Some("osuser".into()),
+            _ => None,
+        });
+        assert_eq!(name, "Alice");
+        assert_eq!(email, "alice@gmail.com");
+
+        // Without env author or fallback, OS username and local email fallback are used.
+        let (name, email) = resolve_author(None, |k| match k {
+            "USER" => Some("osuser".into()),
+            _ => None,
+        });
+        assert_eq!(name, "osuser");
+        assert_eq!(email, "user@sourcedriver.local");
     }
 }

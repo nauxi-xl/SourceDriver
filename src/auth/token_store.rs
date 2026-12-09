@@ -17,6 +17,8 @@ pub struct StoredTokens {
     /// RFC 3339 expiry of `access_token`.
     pub expires_at: String,
     pub account_email: Option<String>,
+    #[serde(default)]
+    pub account_name: Option<String>,
 }
 
 pub trait TokenStore: Send + Sync {
@@ -161,5 +163,23 @@ impl TokenStore for KeyringTokenStore {
             let _ = e.delete_credential();
         }
         self.fallback.clear_tokens()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_tokens_deserializes_legacy_json_without_account_name() {
+        let json = r#"{
+            "access_token": "tok",
+            "refresh_token": "ref",
+            "expires_at": "2099-01-01T00:00:00Z",
+            "account_email": "alice@gmail.com"
+        }"#;
+        let tokens: StoredTokens = serde_json::from_str(json).unwrap();
+        assert_eq!(tokens.account_email.as_deref(), Some("alice@gmail.com"));
+        assert_eq!(tokens.account_name, None);
     }
 }

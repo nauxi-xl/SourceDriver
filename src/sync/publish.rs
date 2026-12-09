@@ -50,6 +50,38 @@ fn clear_pending(repo: &LocalRepo) -> SdResult<()> {
     Ok(())
 }
 
+/// Publishes the current branch, optionally auto-committing working-tree changes first.
+pub async fn publish_with_all(
+    repo: &LocalRepo,
+    client: &dyn DriveClient,
+    title: &str,
+    description: Option<&str>,
+    auto_commit: bool,
+) -> SdResult<PublishResult> {
+    if auto_commit {
+        if read_pending(repo)?.is_some() {
+            return Err(SdError::Other("an interrupted publish is pending; run `sd publish --resume`".into()));
+        }
+        if !matches!(repo.head()?, HeadState::Branch(_)) {
+            return Err(SdError::Other("cannot publish a detached HEAD; check out a branch first".into()));
+        }
+        let conflicts = repo.read_conflict_paths()?;
+        if !conflicts.is_empty() {
+            return Err(SdError::MergeConflicts(conflicts));
+        }
+        if repo.read_merge_head()?.is_some() {
+            return Err(SdError::Other("a merge is in progress; finish it with `sd commit` first".into()));
+        }
+        if !repo.worktree_changes()?.is_empty() {
+            if title.trim().is_empty() {
+                return Err(SdError::Other("publish title must not be empty".into()));
+            }
+            repo.commit_all(title)?;
+        }
+    }
+    publish(repo, client, title, description).await
+}
+
 /// Squashes all drafts of the current branch into one publish commit and pushes it.
 pub async fn publish(repo: &LocalRepo, client: &dyn DriveClient, title: &str, description: Option<&str>) -> SdResult<PublishResult> {
     if read_pending(repo)?.is_some() {
@@ -86,7 +118,7 @@ async fn publish_published_head(repo: &LocalRepo, client: &dyn DriveClient, bran
         return Ok(None);
     }
     if !repo.worktree_changes()?.is_empty() {
-        return Err(SdError::Other("uncommitted changes; run `sd commit` or `sd amend` first".into()));
+        return Err(SdError::Other("uncommitted changes; run `sd commit`, `sd amend`, or `sd publish -a -m <title>`".into()));
     }
     let push = push_commit(repo, client, branch, &head).await?;
     Ok(Some(PublishResult { push, drafts_folded: 0, branch_updated: false }))
@@ -423,5 +455,50 @@ mod tests {
         assert!(r.branch_updated);
         assert_eq!(head(&env.repo), commit);
         assert!(read_pending(&env.repo).unwrap().is_none());
+    }
+
+    #[tokio::test] // Review Focus #5
+    async fn publish_all_auto_commits_and_preserves_draft_on_rejection_and_blocks_conflicts() {
+        let env = env().await;
+        draft(&env.repo, "a.txt", "0\n", "base");
+        publish(&env.repo, &env.alice, "Base", None).await.unwrap();
+
+        // 1. Dirty worktree + auto_commit = false errors with publish -a hint; auto_commit = true succeeds in 1 step.
+        std::fs::write(env.dir.path().join("a.txt"), "1\n").unwrap();
+        let hint_err = publish_with_all(&env.repo, &env.alice, "No auto", None, false).await.unwrap_err().to_string();
+        assert!(hint_err.contains("sd publish -a -m <title>"), "{hint_err}");
+        let r1 = publish_with_all(&env.repo, &env.alice, "One step", None, true).await.unwrap();
+        assert_eq!(r1.drafts_folded, 1);
+        assert!(env.repo.worktree_changes().unwrap().is_empty());
+        assert_eq!(remote_head(&env, "main").await, r1.push.commit);
+
+        // 2. Clean worktree + existing draft + auto_commit = true publishes existing draft without error.
+        draft(&env.repo, "b.txt", "b\n", "existing draft");
+        let r2 = publish_with_all(&env.repo, &env.alice, "Existing draft", None, true).await.unwrap();
+        assert_eq!(r2.drafts_folded, 1);
+        assert_eq!(remote_head(&env, "main").await, r2.push.commit);
+
+        // 3. Dirty worktree + Drive Web drift + auto_commit = true returns WebDriftExists AND leaves new draft committed.
+        let a_id = child_id(&env.alice, &env.folder, "a.txt").await;
+        env.alice.simulate_web_edit(&a_id, b"web edit\n", user("carol")).unwrap();
+        std::fs::write(env.dir.path().join("c.txt"), "local dirty\n").unwrap();
+        let err = publish_with_all(&env.repo, &env.alice, "Will drift", None, true).await.unwrap_err();
+        assert!(matches!(err, SdError::WebDriftExists), "unexpected error: {err:?}");
+        assert!(env.repo.worktree_changes().unwrap().is_empty());
+        assert_eq!(env.repo.drafts().unwrap().len(), 1);
+
+        // 4. Unresolved merge conflict + auto_commit = true fails with SdError::MergeConflicts without creating a commit.
+        let env_c = crate::sync::test_support::env().await;
+        draft(&env_c.repo, "f.txt", "a\nb\nc\n", "base");
+        env_c.repo.checkout("other", true).unwrap();
+        draft(&env_c.repo, "f.txt", "a\nX\nc\n", "other");
+        env_c.repo.checkout("main", false).unwrap();
+        draft(&env_c.repo, "f.txt", "a\nY\nc\n", "main");
+        let before_head = head(&env_c.repo);
+        let outcome = merge_commit(&env_c.repo, &env_c.repo.read_ref("refs/heads/other").unwrap().unwrap(), false, None).unwrap();
+        assert!(matches!(outcome, crate::core::merge::MergeOutcome::Conflicted(_)));
+        let err = publish_with_all(&env_c.repo, &env_c.alice, "Conflict publish", None, true).await.unwrap_err();
+        assert!(matches!(err, SdError::MergeConflicts(_)), "unexpected error: {err:?}");
+        assert_eq!(head(&env_c.repo), before_head);
     }
 }

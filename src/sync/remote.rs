@@ -71,6 +71,10 @@ pub async fn read_repo_meta(client: &dyn DriveClient, sd: &str) -> SdResult<Repo
         .ok_or_else(|| SdError::Other("remote .sd/repo.json is missing".into()))
 }
 
+pub async fn write_repo_meta(client: &dyn DriveClient, sd: &str, meta: &RepoMeta) -> SdResult<()> {
+    write_json(client, sd, REPO_JSON, meta).await
+}
+
 pub async fn read_refs(client: &dyn DriveClient, sd: &str) -> SdResult<RemoteRefs> {
     read_json(client, sd, REFS_JSON)
         .await?

@@ -41,6 +41,16 @@ enum RemoteCmd {
 }
 
 #[derive(Subcommand)]
+enum ConfigCmd {
+    /// List configuration values
+    List,
+    /// Get a configuration value
+    Get { key: String },
+    /// Set a configuration value
+    Set { key: String, value: String },
+}
+
+#[derive(Subcommand)]
 enum Cmd {
     /// Authentication
     Auth {
@@ -137,6 +147,11 @@ enum Cmd {
         #[arg(long = "allow-unrelated-histories")]
         allow_unrelated: bool,
     },
+    /// Get or set repository configuration
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigCmd>,
+    },
     /// Squash all drafts into one commit and publish it to Drive
     Publish {
         /// Title of the published change
@@ -144,6 +159,9 @@ enum Cmd {
         message: Option<String>,
         #[arg(long)]
         description: Option<String>,
+        /// Auto-commit uncommitted working-tree changes before publishing
+        #[arg(short = 'a', long, conflicts_with = "resume")]
+        all: bool,
         /// Finish an interrupted publish
         #[arg(long)]
         resume: bool,
@@ -203,8 +221,13 @@ pub async fn run() -> SdResult<()> {
         }
         Cmd::Fetch => remote_cmds::fetch().await,
         Cmd::Pull { allow_unrelated } => remote_cmds::pull(allow_unrelated).await,
-        Cmd::Publish { message, description, resume } => {
-            remote_cmds::publish(message.as_deref(), description.as_deref(), resume).await
+        Cmd::Config { action } => match action.unwrap_or(ConfigCmd::List) {
+            ConfigCmd::List => local_cmds::config_list(),
+            ConfigCmd::Get { key } => remote_cmds::config_get(&key).await,
+            ConfigCmd::Set { key, value } => remote_cmds::config_set(&key, &value).await,
+        },
+        Cmd::Publish { message, description, all, resume } => {
+            remote_cmds::publish(message.as_deref(), description.as_deref(), all, resume).await
         }
         Cmd::Unlock { force } => remote_cmds::unlock(force).await,
         Cmd::Doctor { recover } => remote_cmds::doctor(recover).await,
