@@ -501,4 +501,30 @@ mod tests {
         assert!(matches!(err, SdError::MergeConflicts(_)), "unexpected error: {err:?}");
         assert_eq!(head(&env_c.repo), before_head);
     }
+
+    #[tokio::test]
+    async fn publish_emits_progress_milestones_without_touching_stdout() {
+        use std::sync::{Arc, Mutex};
+
+        let env = env().await;
+        draft(&env.repo, "a.txt", "0\n", "d1");
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen);
+        let cb: crate::sync::progress::ProgressFn = Arc::new(move |msg| {
+            seen_cb.lock().unwrap().push(msg.to_string());
+        });
+
+        crate::sync::progress::with_progress(cb, publish(&env.repo, &env.alice, "Initial", None))
+            .await
+            .unwrap();
+
+        let msgs = seen.lock().unwrap();
+        assert!(msgs.iter().any(|m| m.contains("Checking remote history")), "{msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("Scanning Google Drive")), "{msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("Uploading pack")), "{msgs:?}");
+        assert!(
+            msgs.iter().any(|m| m.contains("Syncing live tree (1 created, 0 updated, 0 moved, 0 trashed)")),
+            "{msgs:?}"
+        );
+    }
 }

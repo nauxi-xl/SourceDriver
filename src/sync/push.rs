@@ -12,6 +12,7 @@ use crate::error::{SdError, SdResult};
 use crate::sync::fetch_pull::repo_folder_id;
 use crate::sync::gdoc::parse_pointer_bytes;
 use crate::sync::lock::{force_unlock, inspect_lock, LockGuard};
+use crate::sync::progress;
 use crate::sync::remote::{self, ts};
 use crate::sync::web_drift::{classify_changes, scan_live_tree, tree_map, DriveScanResult, ScannedEntry};
 
@@ -156,6 +157,7 @@ async fn push_locked(
         } else {
             None
         };
+        progress::report("Scanning Google Drive...");
         let scan = scan_live_tree(client, folder, &repo.ignore_matcher()?, gdoc_mode).await?;
         if !resuming {
             // Drive edits not yet pulled would be silently overwritten by the live-tree sync.
@@ -172,6 +174,7 @@ async fn push_locked(
     let mut pack_id = None;
     let index = remote::read_pack_index(client, sd).await?;
     if !index.packs.iter().any(|p| p.commits.contains(commit)) {
+        progress::report("Uploading pack...");
         // Everything reachable from a remote-tracking head is already on Drive.
         let mut stop: HashSet<ObjectId> = remote_head_local.cloned().into_iter().collect();
         for (_, oid) in repo.remote_tracking_heads()? {
@@ -283,6 +286,11 @@ async fn sync_live_tree(
         }
     }
 
+    let trashed = deletes.len();
+    progress::report(&format!(
+        "Syncing live tree ({created} created, {updated} updated, {moved} moved, {trashed} trashed)..."
+    ));
+
     let mut dir_ids = BTreeMap::new();
     for d in &dirs {
         dir_ids.insert(d.clone(), remote::ensure_dir(client, folder, d).await?);
@@ -298,7 +306,6 @@ async fn sync_live_tree(
             other => other,
         });
     }
-    let trashed = deletes.len();
     ops.extend(deletes.iter().map(|d| Op::Trash { id: d.drive_file.id.clone() }));
 
     // shortcut: no mid-sync heartbeat; the 5 min TTL covers typical pushes, add one for huge trees.

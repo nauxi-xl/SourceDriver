@@ -10,6 +10,7 @@ use crate::drive::types::{DriveRole, GdocMode};
 use crate::error::{SdError, SdResult};
 use crate::sync::fetch_pull::{fetch, pull, repo_folder_id};
 use crate::sync::lock::{force_unlock, inspect_lock, LockGuard};
+use crate::sync::progress;
 use crate::sync::push::push;
 use crate::sync::remote;
 use crate::sync::web_drift::scan_live_tree;
@@ -62,6 +63,7 @@ pub fn parse_drive_target(input: &str) -> DriveTarget {
 
 /// Lists folders in My Drive and Shared with me that contain `.sd/repo.json`.
 pub async fn list_remote_repos(client: &dyn DriveClient) -> SdResult<Vec<RemoteRepoSummary>> {
+    progress::report("Scanning Drive folders...");
     // Real Drive lists the My Drive root by its own id in `parents`, never the "root" alias.
     let root_id = client.get_file_meta("root").await?.id;
     let folders = client.list_root_and_shared_folders().await?;
@@ -170,6 +172,7 @@ pub async fn clone_repo(client: &dyn DriveClient, target: &str, dest_dir: &Path)
     if dest_dir.exists() && std::fs::read_dir(dest_dir)?.next().is_some() {
         return Err(SdError::Other(format!("destination '{}' is not empty", dest_dir.display())));
     }
+    progress::report("Resolving repository...");
     let folder = resolve_target(client, target, false).await?;
     let sd = remote::find_sd_folder(client, &folder).await?;
     let meta = remote::read_repo_meta(client, &sd.id).await?;
@@ -181,6 +184,7 @@ pub async fn clone_repo(client: &dyn DriveClient, target: &str, dest_dir: &Path)
         .map(|u| (Some(u.display_name), Some(u.email)));
     let repo = LocalRepo::init_with_author(dest_dir, &meta.default_branch, author_fallback)?;
     link_config(&repo, &folder, &meta.repo_id)?;
+    progress::report("Pulling repository...");
     pull(&repo, client, false).await?;
     Ok(repo)
 }
@@ -284,6 +288,7 @@ pub async fn run_doctor(repo: &LocalRepo, client: Option<&dyn DriveClient>, reco
     }
 
     if let Some(client) = client {
+        progress::report("Scanning Google Drive...");
         let folder = repo_folder_id(repo)?;
         let sd = remote::find_sd_folder(client, &folder).await?;
         let meta = remote::read_repo_meta(client, &sd.id).await?;

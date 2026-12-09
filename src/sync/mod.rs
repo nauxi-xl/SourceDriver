@@ -2,6 +2,7 @@ pub mod fetch_pull;
 pub mod gdoc;
 pub mod lifecycle;
 pub mod lock;
+pub mod progress;
 pub mod publish;
 pub mod push;
 pub mod remote;

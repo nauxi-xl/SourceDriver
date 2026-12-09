@@ -9,6 +9,7 @@ use crate::drive::client::DriveClient;
 use crate::drive::types::{DriveRole, RemoteLock, RemoteRefs, RepoMeta};
 use crate::error::{SdError, SdResult};
 use crate::sync::lock::{inspect_lock, LockGuard};
+use crate::sync::progress;
 use crate::sync::remote::{self, ts};
 use crate::sync::web_drift::{
     classify_changes, detect_and_build_web_commit, scan_live_tree, tree_map, WebDriftReport,
@@ -67,6 +68,7 @@ fn ancestors(repo: &LocalRepo, start: &ObjectId) -> SdResult<HashSet<ObjectId>> 
 /// Read-only comparison of local branch, remote refs, lock and live Drive tree (no blob downloads).
 pub async fn remote_status(repo: &LocalRepo, client: &dyn DriveClient) -> SdResult<RemoteStatusSummary> {
     let folder = repo_folder_id(repo)?;
+    progress::report("Scanning Google Drive...");
     let sd = remote::find_sd_folder(client, &folder).await?;
     let meta = remote::read_repo_meta(client, &sd.id).await?;
     let refs = remote::read_refs(client, &sd.id).await?;
@@ -127,6 +129,7 @@ pub(crate) async fn fetch_packs_and_refs(
     client: &dyn DriveClient,
 ) -> SdResult<(String, RepoMeta, RemoteRefs, Vec<String>)> {
     let folder = repo_folder_id(repo)?;
+    progress::report("Checking remote history...");
     let sd = remote::find_sd_folder(client, &folder).await?;
     let now = Utc::now();
     if let Some((_, lock, true)) = inspect_lock(client, &sd.id, now).await? {
@@ -143,7 +146,16 @@ pub(crate) async fn fetch_packs_and_refs(
     let refs = remote::read_refs(client, &sd.id).await?;
 
     let mut fetched_packs = Vec::new();
-    for pack in remote::read_pack_index(client, &sd.id).await?.packs {
+    let index = remote::read_pack_index(client, &sd.id).await?;
+    let missing = index
+        .packs
+        .iter()
+        .filter(|p| !p.commits.iter().all(|c| repo.store().has_object(c)))
+        .count();
+    if missing > 0 {
+        progress::report(&format!("Downloading {missing} pack(s)..."));
+    }
+    for pack in index.packs {
         if pack.commits.iter().all(|c| repo.store().has_object(c)) {
             continue;
         }
@@ -171,6 +183,7 @@ pub async fn fetch(repo: &LocalRepo, client: &dyn DriveClient) -> SdResult<Fetch
         Some(c) => return Err(SdError::Other(format!("live_tree_commit {c} is missing from remote packs"))),
         None => None,
     };
+    progress::report("Scanning Google Drive...");
     let report = detect_and_build_web_commit(
         client,
         &folder,
