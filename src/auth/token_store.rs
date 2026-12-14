@@ -107,7 +107,8 @@ impl TokenStore for FileTokenStore {
     }
 }
 
-/// OS keyring storage that falls back to `FileTokenStore` whenever the keyring is unavailable.
+/// OS keyring storage on Windows and Apple platforms (falling back to `FileTokenStore` when
+/// unavailable). Other platforms (such as Linux and WSL) persist directly via `FileTokenStore`.
 #[derive(Debug, Clone)]
 pub struct KeyringTokenStore {
     fallback: FileTokenStore,
@@ -118,11 +119,13 @@ impl KeyringTokenStore {
         Self { fallback }
     }
 
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "ios"))]
     fn get<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
         let secret = keyring::Entry::new("sourcedriver", key).ok()?.get_password().ok()?;
         serde_json::from_str(&secret).ok()
     }
 
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "ios"))]
     fn put<T: Serialize>(&self, key: &str, value: &T) -> bool {
         let Ok(json) = serde_json::to_string(value) else { return false };
         keyring::Entry::new("sourcedriver", key)
@@ -131,6 +134,7 @@ impl KeyringTokenStore {
     }
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "ios"))]
 impl TokenStore for KeyringTokenStore {
     fn load_client_config(&self) -> SdResult<Option<OAuthClientConfig>> {
         match self.get(CLIENT_FILE) {
@@ -166,6 +170,25 @@ impl TokenStore for KeyringTokenStore {
     }
 }
 
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios")))]
+impl TokenStore for KeyringTokenStore {
+    fn load_client_config(&self) -> SdResult<Option<OAuthClientConfig>> {
+        self.fallback.load_client_config()
+    }
+    fn save_client_config(&self, cfg: &OAuthClientConfig) -> SdResult<()> {
+        self.fallback.save_client_config(cfg)
+    }
+    fn load_tokens(&self) -> SdResult<Option<StoredTokens>> {
+        self.fallback.load_tokens()
+    }
+    fn save_tokens(&self, tokens: &StoredTokens) -> SdResult<()> {
+        self.fallback.save_tokens(tokens)
+    }
+    fn clear_tokens(&self) -> SdResult<()> {
+        self.fallback.clear_tokens()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,5 +204,65 @@ mod tests {
         let tokens: StoredTokens = serde_json::from_str(json).unwrap();
         assert_eq!(tokens.account_email.as_deref(), Some("alice@gmail.com"));
         assert_eq!(tokens.account_name, None);
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios")))]
+    #[test]
+    fn keyring_token_store_persists_across_instances_on_non_keyring_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KeyringTokenStore::new(FileTokenStore::new(dir.path()));
+        let cfg = OAuthClientConfig {
+            client_id: "cid".into(),
+            client_secret: "csec".into(),
+        };
+        let tokens = StoredTokens {
+            access_token: "acc".into(),
+            refresh_token: Some("ref".into()),
+            expires_at: "2099-01-01T00:00:00Z".into(),
+            account_email: Some("alice@gmail.com".into()),
+            account_name: Some("Alice".into()),
+        };
+
+        store.save_client_config(&cfg).unwrap();
+        store.save_tokens(&tokens).unwrap();
+
+        let client_path = dir.path().join(CLIENT_FILE);
+        let tokens_path = dir.path().join(TOKENS_FILE);
+        assert!(client_path.exists(), "client.json must be written to disk");
+        assert!(tokens_path.exists(), "tokens.json must be written to disk");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&client_path, &tokens_path] {
+                let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+        }
+
+        let reopened = KeyringTokenStore::new(FileTokenStore::new(dir.path()));
+        assert_eq!(reopened.load_client_config().unwrap(), Some(cfg.clone()));
+        assert_eq!(reopened.load_tokens().unwrap(), Some(tokens));
+
+        reopened.clear_tokens().unwrap();
+        assert_eq!(reopened.load_tokens().unwrap(), None);
+        assert_eq!(reopened.load_client_config().unwrap(), Some(cfg));
+    }
+
+    #[test]
+    fn file_token_store_returns_none_when_missing_and_errors_on_corrupt_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_store = FileTokenStore::new(dir.path());
+        assert_eq!(file_store.load_client_config().unwrap(), None);
+        assert_eq!(file_store.load_tokens().unwrap(), None);
+
+        std::fs::write(dir.path().join(TOKENS_FILE), b"{not valid json").unwrap();
+        assert!(matches!(file_store.load_tokens(), Err(SdError::Json(_))));
+
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios")))]
+        {
+            let keyring_store = KeyringTokenStore::new(FileTokenStore::new(dir.path()));
+            assert!(matches!(keyring_store.load_tokens(), Err(SdError::Json(_))));
+        }
     }
 }

@@ -1,10 +1,11 @@
 [package]
 name = "sourcedriver"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Git-like CLI version control backed by Google Drive"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/nauxi-xl/SourceDriver"
 keywords = ["git", "vcs", "google-drive", "cli", "sync"]
 categories = ["command-line-utilities", "development-tools"]
 exclude = [
@@ -14,6 +15,8 @@ exclude = [
     "/graphify-out/",
     "/docs/",
     "/target/",
+    "/AGENTS.md",
+    "/.gitattributes",
 ]
 
 [[bin]]
@@ -28,7 +31,6 @@ clap = { version = "4", features = ["derive"] }
 diffy = "0.4"
 hex = "0.4"
 ignore = "0.4"
-keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
 md-5 = "0.10"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
@@ -47,4 +49,7 @@ zstd = "0.13"
 assert_cmd = "2"
 predicates = "3"
 tempfile = "3"
+
+[target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "ios"))'.dependencies]
+keyring = { version = "3", features = ["apple-native", "windows-native"] }
 
